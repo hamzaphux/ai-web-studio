@@ -1,0 +1,159 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<!--AIWS-CONFIG-->
+<style>
+  :root { --ink: var(--figma-color-text, #161616); --ink3: var(--figma-color-text-secondary, #8a8883); --line: var(--figma-color-border, #e4e3df); --bg: var(--figma-color-bg, #fff); --soft: var(--figma-color-bg-secondary, #f6f6f4); }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 16px; font: 12px/1.45 Inter, system-ui, sans-serif; color: var(--ink); background: var(--bg); }
+  h1 { font-size: 14px; margin: 0 0 4px; }
+  p { margin: 0 0 12px; color: var(--ink3); }
+  label { display: grid; gap: 4px; margin-bottom: 10px; font-weight: 500; }
+  input { width: 100%; padding: 7px 8px; border: 1px solid var(--line); border-radius: 6px; font: inherit; color: var(--ink); background: var(--bg); }
+  button { width: 100%; padding: 8px; border: 0; border-radius: 6px; background: #161616; color: #fff; font: inherit; font-weight: 600; cursor: pointer; }
+  button.pick { display: block; text-align: left; margin-bottom: 6px; background: var(--soft); color: var(--ink); border: 1px solid var(--line); font-weight: 500; }
+  button.pick small { display: block; color: var(--ink3); font-weight: 400; }
+  .link { background: none; border: 0; padding: 0; width: auto; color: var(--ink3); text-decoration: underline; font-weight: 400; cursor: pointer; }
+  #status { margin: 4px 0 8px; padding: 8px; border-radius: 6px; background: var(--soft); }
+  #log { list-style: none; margin: 0; padding: 0; max-height: 170px; overflow: auto; }
+  #log li { padding: 4px 0; border-top: 1px solid var(--line); color: var(--ink3); }
+  .ok { color: #1e7a3c; } .bad { color: #b42318; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+  <h1>AI Web Studio</h1>
+  <p id="intro">Keep this open while the agents build boards in this file.</p>
+
+  <!-- Team plugin (downloaded from the studio): picks the project once per file, then connects by itself. -->
+  <div id="picker" hidden>
+    <p id="pickText">Which project is this Figma file for? You only choose once per file.</p>
+    <div id="choices"></div>
+  </div>
+
+  <!-- Plain copy of the plugin (from the repo folder): address and project code by hand. -->
+  <form id="f" hidden>
+    <label>Studio address<input id="server" placeholder="https://your-studio.vercel.app" required></label>
+    <label>Project code<input id="token" placeholder="From the project page" required></label>
+    <button id="go" type="submit">Connect</button>
+  </form>
+
+  <div id="status">Starting…</div>
+  <p id="linked" hidden><span id="linkedName"></span> · <button class="link" id="change" type="button">Change project</button></p>
+  <ul id="log"></ul>
+<script>
+  const $ = (id) => document.getElementById(id);
+  const BAKED = window.AIWS || null; // { server, key } written in by the studio's download
+  let timer = null, busy = false, server = "", token = "", key = "", projectId = "", fileKey = null;
+
+  const say = (text, cls) => { $("status").textContent = text; $("status").className = cls || ""; };
+  const note = (text, cls) => {
+    const li = document.createElement("li"); li.textContent = `${new Date().toLocaleTimeString()} · ${text}`; if (cls) li.className = cls;
+    $("log").prepend(li); while ($("log").children.length > 30) $("log").lastChild.remove();
+  };
+  const toMain = (msg) => parent.postMessage({ pluginMessage: msg }, "*");
+  const post = (path, body) => fetch(server + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) })
+    .then(async (r) => {
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) { const e = new Error(j.error || `Error ${r.status}`); e.code = j.code; throw e; }
+      return j;
+    });
+  const who = () => (BAKED ? { key, projectId } : { token });
+
+  function stopPolling() { clearInterval(timer); timer = null; }
+  function startPolling() { stopPolling(); poll(); timer = setInterval(poll, 3000); }
+
+  async function poll() {
+    if (busy) return;
+    try {
+      const r = await post("/api/figma/job", who());
+      say(r.job ? "Building…" : `Connected to ${r.project}. Waiting for boards…`, "ok");
+      if (BAKED) { $("linkedName").textContent = `Linked to ${r.project}`; $("linked").hidden = false; }
+      if (r.job) {
+        busy = true;
+        note(`Building a board for the ${r.job.agent} agent`);
+        toMain({ type: "run", jobId: r.job.id, script: r.job.script });
+      }
+    } catch (err) {
+      if (err.code === "unlinked") { toMain({ type: "unlink" }); projectId = ""; stopPolling(); return showPicker(); }
+      if (err.code === "bad_key") stopPolling();
+      say(`Not connected: ${err.message}`, "bad");
+    }
+  }
+
+  // Team plugin: link this file to a project (automatically when the project's Figma link matches it).
+  async function showPicker() {
+    $("linked").hidden = true;
+    say("Looking for this file's project…");
+    try {
+      const r = await post("/api/figma/link", { key, fileKey });
+      if (r.match) return link(r.match.id);
+      $("choices").innerHTML = "";
+      for (const p of r.projects) {
+        const b = document.createElement("button");
+        b.className = "pick"; b.type = "button";
+        b.textContent = p.name;
+        const s = document.createElement("small"); s.textContent = p.phase; b.appendChild(s);
+        b.onclick = () => link(p.id);
+        $("choices").appendChild(b);
+      }
+      if (!r.projects.length) $("pickText").textContent = "No open projects yet. Create one in the studio, then run the plugin again.";
+      $("picker").hidden = false;
+      say("Pick the project for this file.");
+    } catch (err) {
+      say(`Not connected: ${err.message}`, "bad");
+    }
+  }
+
+  async function link(id) {
+    try {
+      const r = await post("/api/figma/link", { key, projectId: id, fileKey });
+      projectId = r.project.id;
+      toMain({ type: "link", projectId });
+      $("picker").hidden = true;
+      note(`This file is now linked to ${r.project.name}`, "ok");
+      startPolling();
+    } catch (err) {
+      say(`Could not link: ${err.message}`, "bad");
+    }
+  }
+
+  $("change").onclick = () => { stopPolling(); toMain({ type: "unlink" }); projectId = ""; showPicker(); };
+
+  // The main thread answers with this file's details, then with each script's result.
+  onmessage = (e) => {
+    const m = e.data.pluginMessage || {};
+    if (m.type === "blocked") say(`This Figma blocks the plugin from running board scripts: ${m.reason}`, "bad");
+    if (m.type === "init") {
+      fileKey = m.fileKey || null;
+      if (BAKED) {
+        server = String(BAKED.server).replace(/\/+$/, ""); key = BAKED.key;
+        projectId = m.projectId || "";
+        if (projectId) startPolling(); else showPicker();
+      } else {
+        $("f").hidden = false;
+        $("server").value = (m.saved && m.saved.server) || "";
+        $("token").value = (m.saved && m.saved.token) || "";
+        say("Not connected.");
+      }
+    }
+    if (m.type === "result") {
+      post("/api/figma/result", { ...who(), jobId: m.jobId, ok: m.ok, result: m.result })
+        .then(() => note(m.ok ? "Board built" : `Script failed: ${m.result.slice(0, 120)}`, m.ok ? "ok" : "bad"))
+        .catch((err) => note(`Could not report back: ${err.message}`, "bad"))
+        .finally(() => { busy = false; });
+    }
+  };
+
+  $("f").onsubmit = (e) => {
+    e.preventDefault();
+    server = $("server").value.trim().replace(/\/+$/, "");
+    token = $("token").value.trim();
+    toMain({ type: "save", server, token });
+    startPolling();
+    $("go").textContent = "Reconnect";
+  };
+</script>
+</body>
+</html>

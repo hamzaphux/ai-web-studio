@@ -1,0 +1,9 @@
+# Never upload local test data, secrets or build output to Vercel.
+.data
+.workflow-data
+.env
+.env.*
+!.env.example
+.next
+node_modules
+src/app/.well-known/workflow

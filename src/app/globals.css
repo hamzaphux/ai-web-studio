@@ -1,0 +1,63 @@
+@import "tailwindcss";
+
+@theme {
+  --color-canvas: #f6f6f4;
+  --color-line: #e4e3df;
+  --color-ink: #161616;
+  --color-ink-2: #4a4945;
+  --color-ink-3: #8a8883;
+  --color-good: #1e7a3c;
+  --color-good-bg: #e6f4ea;
+  --color-warn: #94600a;
+  --color-warn-bg: #fcf1d9;
+  --color-bad: #b42318;
+  --color-bad-bg: #fde7e7;
+  --font-sans: var(--font-inter), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+body {
+  background: var(--color-canvas);
+  color: var(--color-ink);
+}
+
+.input {
+  width: 100%;
+  border: 1px solid var(--color-line);
+  background: white;
+  border-radius: 10px;
+  padding: 8px 12px;
+  font-size: 14px;
+}
+.input:focus {
+  outline: 2px solid var(--color-ink);
+  outline-offset: 1px;
+}
+.btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  border-radius: 10px;
+  background: var(--color-ink);
+  color: white;
+  padding: 8px 16px;
+  font-size: 14px;
+  font-weight: 500;
+}
+.btn:hover { opacity: 0.9; }
+.btn-ghost {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 10px;
+  border: 1px solid var(--color-line);
+  background: white;
+  padding: 8px 16px;
+  font-size: 14px;
+  font-weight: 500;
+}
+.btn-ghost:hover { border-color: var(--color-ink-3); }
+.card {
+  background: white;
+  border: 1px solid var(--color-line);
+  border-radius: 14px;
+}

@@ -1,0 +1,13 @@
+{
+  "name": "AI Web Studio",
+  "id": "ai-web-studio-cloud-bridge",
+  "api": "1.0.0",
+  "main": "code.js",
+  "ui": "ui.html",
+  "editorType": ["figma"],
+  "documentAccess": "dynamic-page",
+  "networkAccess": {
+    "allowedDomains": ["*"],
+    "reasoning": "Connects to the AI Web Studio address you enter, to fetch the board scripts its agents write and report back."
+  }
+}
