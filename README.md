@@ -93,8 +93,10 @@ npm run deploy
 First-time setup:
 
 
-1. Push this repo to GitHub. In Vercel, **Add New → Project**, pick the repo, and set **Root Directory** to
-   `AI-Web-Studio/cloud`.
+1. Push this repo to the work GitHub account (it is its own repo, so the Root Directory is the default `/`). In the
+   Vercel project, **Settings → Git → Connect Git Repository** and pick it. Every push to `main` then deploys to
+   production, and other branches get preview links. `credential.useHttpPath` is on in this repo's git config, so
+   GitHub asks for the work login for this repo instead of reusing another account saved in the Mac's keychain.
 2. **Storage → Create → Neon (Postgres)**, connect it to the project. It sets `DATABASE_URL`. Tables are created on
    first use.
 3. **Settings → Environment Variables:** `APP_PASSWORD` (the team password) and `OPENROUTER_API_KEY`.
