@@ -81,6 +81,18 @@ to `.data/db.json`. Workflow runs can be inspected with `npx workflow web`.
 
 ## Deploy to Vercel
 
+This folder is its own git repo, with the work email as commit author (`.git/config`). Keep it that way: the Vercel
+CLI attaches the latest commit's author to each deploy, and Vercel blocks deploys from authors who aren't on the
+team. `npm run deploy` checks that, then deploys with `VERCEL_TOKEN`:
+
+```bash
+read -s VERCEL_TOKEN && export VERCEL_TOKEN
+npm run deploy
+```
+
+First-time setup:
+
+
 1. Push this repo to GitHub. In Vercel, **Add New → Project**, pick the repo, and set **Root Directory** to
    `AI-Web-Studio/cloud`.
 2. **Storage → Create → Neon (Postgres)**, connect it to the project. It sets `DATABASE_URL`. Tables are created on
