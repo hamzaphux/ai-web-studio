@@ -7,6 +7,7 @@ import type { ToolDef } from "./models";
 import type { ToolName } from "./agents";
 import type { AgentId } from "./types";
 import { db } from "./store";
+import { saveDoc } from "./files";
 
 /** What the model sees for each tool. */
 export const TOOL_DEFS: Record<ToolName, ToolDef> = {
@@ -60,8 +61,8 @@ export async function runTool(projectId: string, agent: AgentId, name: string, a
     }
     case "write_doc": {
       const p = String(args.path ?? "").replace(/^\/+/, "");
-      if (!/^[\w\-./ <>|]+\.(md|json|csv)$/.test(p) || p.includes("..")) return "Error: use a relative path ending in .md, .json or .csv.";
-      const d = await store.putDoc(projectId, p, String(args.content ?? ""), agent);
+      if (!/^[\w\-./ ]+\.(md|json|csv)$/.test(p) || p.includes("..")) return "Error: use a relative path ending in .md, .json or .csv.";
+      const d = await saveDoc(projectId, p, String(args.content ?? ""), agent);
       await store.addEvent({ projectId, agent, kind: "tool", text: `Wrote ${p} (v${d.version})` });
       return `Saved ${p} as version ${d.version}.`;
     }

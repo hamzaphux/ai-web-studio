@@ -15,7 +15,7 @@ const sql = { query: async (text, params) => (await pool.query(text, params)).ro
 const a = new PgStore(sql), b = new PgStore(sql);
 const now = new Date().toISOString();
 const project = (id, token) => ({
-  id, name: `P ${id}`, settings: { type: "Website" }, status: "running", phase: "Intake",
+  id, customerId: "c1", name: `P ${id}`, settings: { type: "Website" }, status: "running", phase: "Intake",
   figmaToken: token, budgetUsd: 15, createdAt: now, updatedAt: now,
 });
 const results = [];
@@ -62,7 +62,7 @@ await check("docs: versions go up, one row per path, listed by path", async () =
 });
 await check("docs: two agents writing the same new path at once", async () => {
   await Promise.all([a.putDoc("p1", "race.md", "one", "copy"), b.putDoc("p1", "race.md", "two", "flow")]);
-  const rows = (await pool.query("select count(*)::int n from docs where project_id='p1' and key='race.md'")).rows;
+  const rows = (await pool.query("select count(*)::int n from documents where project_id='p1' and path='race.md'")).rows;
   assert.equal(rows[0].n, 1);
 });
 await check("questions: add, answer, list in order", async () => {
@@ -117,10 +117,70 @@ await check("team settings: empty at first, saved, read by another function", as
   await a.putTeamSettings({ models: { ia: { model: "openai/gpt-6.2-sol", web: true } } });
   assert.equal((await b.getTeamSettings()).models.ia.model, "openai/gpt-6.2-sol");
 });
+await check("customers: create, list by name, rename keeps the folder", async () => {
+  await a.createCustomer({ id: "c2", slug: "zeta-labs", name: "Zeta Labs", createdAt: now });
+  await b.createCustomer({ id: "c1", slug: "acme", name: "Acme", createdAt: now });
+  assert.deepEqual((await a.listCustomers()).map((c) => c.name), ["Acme", "Zeta Labs"]);
+  const r = await a.updateCustomer("c2", { name: "Zeta Labs Ltd", notes: "n" });
+  assert.equal(r.slug, "zeta-labs");
+  assert.equal((await b.getCustomer("c2")).name, "Zeta Labs Ltd");
+  await assert.rejects(a.createCustomer({ id: "c3", slug: "acme", name: "Dup", createdAt: now }), "slug must be unique");
+});
+await check("projects: listed per customer, moved between customers", async () => {
+  assert.deepEqual((await a.listProjects("c1")).map((p) => p.id).sort(), ["p1", "p2"]);
+  assert.equal((await a.listProjects("c2")).length, 0);
+  await a.updateProject("p2", { customerId: "c2" });
+  assert.deepEqual((await b.listProjects("c2")).map((p) => p.id), ["p2"]);
+  assert.equal((await a.listProjects()).length, 2);
+});
+await check("documents: every save kept as a version, latest on top", async () => {
+  await a.putDoc("p1", "content/home.md", "one", "copy");
+  await a.putDoc("p1", "content/home.md", "two", "copy");
+  await b.putDoc("p1", "content/home.md", "three", "reviewer");
+  const vs = await a.listDocVersions("p1", "content/home.md");
+  assert.deepEqual(vs.map((v) => v.version), [3, 2, 1]);
+  assert.equal(vs[0].author, "reviewer");
+  assert.equal((await a.getDocVersion("p1", "content/home.md", 1)).content, "one");
+  assert.equal((await a.getDoc("p1", "content/home.md")).content, "three");
+  assert.equal(await a.getDocVersion("p1", "content/home.md", 9), null);
+});
+await check("documents: five agents saving one file at once get five versions", async () => {
+  await Promise.all([1, 2, 3, 4, 5].map((n) => (n % 2 ? a : b).putDoc("p1", "race2.md", `v${n}`, "copy")));
+  const vs = await a.listDocVersions("p1", "race2.md");
+  assert.deepEqual(vs.map((v) => v.version), [5, 4, 3, 2, 1]);
+  assert.equal((await a.getDoc("p1", "race2.md")).version, 5);
+});
 await check("text with quotes, unicode and $1 survives", async () => {
   const t = `It's "fine" · ✓ $1 \\n ${"x".repeat(50000)}`;
   await a.putDoc("p1", "odd.md", t, "copy");
   assert.equal((await b.getDoc("p1", "odd.md")).content, t);
+});
+
+// Data written by the version before customers: old tables and rows, then the new store starts on top.
+await check("old data moves over: projects to Unsorted, docs to documents with version history", async () => {
+  await pool.query("drop schema public cascade; create schema public");
+  for (const t of ["projects", "docs", "questions", "gates", "events", "usage", "figma_jobs", "settings"]) {
+    await pool.query(`create table ${t} (id text primary key, project_id text, key text, data jsonb not null, created_at timestamptz default now())`);
+  }
+  await pool.query("create unique index docs_path on docs (project_id, key)");
+  const old = { id: "old1", name: "Old project", settings: { type: "Website" }, status: "waiting", phase: "Gate 1", figmaToken: "tokOld", budgetUsd: 15, createdAt: now, updatedAt: now };
+  await pool.query("insert into projects (id, project_id, key, data) values ($1,$1,$2,$3)", ["old1", "tokOld", JSON.stringify(old)]);
+  await pool.query("insert into docs (id, project_id, key, data) values ('d1','old1','brief/PRD.md',$1)", [JSON.stringify({ projectId: "old1", path: "brief/PRD.md", content: "old prd", author: "intake", version: 3, updatedAt: now })]);
+  const fresh = new PgStore(sql), other = new PgStore(sql);
+  const [p] = await Promise.all([fresh.getProject("old1"), other.listCustomers()]); // two cold starts migrate at once
+  assert.equal(p.customerId, "unsorted");
+  assert.deepEqual((await fresh.listCustomers()).map((c) => c.name), ["Unsorted"]);
+  assert.deepEqual((await fresh.listProjects("unsorted")).map((x) => x.id), ["old1"]);
+  const d = await fresh.getDoc("old1", "brief/PRD.md");
+  assert.equal(d.content, "old prd"); assert.equal(d.version, 3);
+  assert.deepEqual((await fresh.listDocVersions("old1", "brief/PRD.md")).map((v) => v.version), [3]);
+  const next = await fresh.putDoc("old1", "brief/PRD.md", "new prd", "ia");
+  assert.equal(next.version, 4);
+  assert.equal((await fresh.projectByFigmaToken("tokOld")).id, "old1");
+  // Running the migration again (another cold start) changes nothing.
+  const again = new PgStore(sql);
+  assert.equal((await again.listDocVersions("old1", "brief/PRD.md")).length, 2);
+  assert.equal((await again.listCustomers()).length, 1);
 });
 
 await pool.end();

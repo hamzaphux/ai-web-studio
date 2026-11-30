@@ -12,15 +12,28 @@ export const dynamic = "force-dynamic";
 const TYPES = ["Website", "Redesign of an existing site", "Product (SaaS, CRM, dashboard)", "One flow", "Enhancements", "Brand or logo only", "Graphics only"];
 
 export default async function NewProject({ searchParams }: PageProps<"/new">) {
-  const { error } = await searchParams;
-  const team = await db().getTeamSettings();
+  const { error, customer: preset } = await searchParams;
+  const [team, customers] = await Promise.all([db().getTeamSettings(), db().listCustomers()]);
+  const presetId = typeof preset === "string" && customers.some((c) => c.id === preset) ? preset : "";
   return (
     <div className="mx-auto w-full max-w-3xl px-4 py-8 sm:px-8">
       <h1 className="text-2xl font-semibold tracking-tight">New project</h1>
       <p className="mt-1 text-sm text-ink-2">The agents start as soon as you create it. You will see their questions on the project page.</p>
       {typeof error === "string" && <p className="card mt-4 border-bad/30 p-3 text-sm text-bad" role="alert">{error}</p>}
       <form action={createProject} className="mt-6 grid gap-5">
-        <Field label="Client or project name"><input className="input" name="name" required maxLength={80} placeholder="Acme Dental" /></Field>
+        <div className="grid gap-5 sm:grid-cols-2">
+          <Field label="Customer">
+            <select className="input" name="customerId" defaultValue={presetId || (customers.length ? "" : "__new")} required>
+              {customers.length > 0 && <option value="" disabled>Pick a customer…</option>}
+              {customers.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+              <option value="__new">New customer…</option>
+            </select>
+          </Field>
+          <Field label="New customer's name" hint="Only when you picked New customer.">
+            <input className="input" name="customerName" maxLength={80} placeholder="Crumb & Co" />
+          </Field>
+        </div>
+        <Field label="Project name"><input className="input" name="name" required maxLength={80} placeholder="Website, Brand refresh, Booking flow…" /></Field>
         <Field label="Request type">
           <select className="input" name="type" defaultValue="Website">{TYPES.map((t) => <option key={t}>{t}</option>)}</select>
         </Field>

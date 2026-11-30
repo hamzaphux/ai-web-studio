@@ -1,5 +1,6 @@
 import { databaseUrl, db } from "./store";
 import { baseUrl } from "./models";
+import { fileStorage } from "./files";
 
 export interface Check { name: string; ok: boolean; detail: string }
 
@@ -27,6 +28,16 @@ export async function setupChecks(): Promise<Check[]> {
       checks.push({ name: "Database", ok: false, detail: `${conn.name} is set, but the database refused: ${redact((e as Error).message)}` });
     }
   }
+
+  const files = fileStorage();
+  checks.push({
+    name: "File storage", ok: files !== "none",
+    detail: files === "blob"
+      ? "Vercel Blob is connected: every document is also saved as a private file at customers/<customer>/<project>/…"
+      : files === "local"
+        ? "Documents are also saved as files in .data/files/ on this computer."
+        : "Not connected. Documents are safe in the database and download as zips; to also keep them as files, open the project's Storage tab in Vercel, create a Blob store (private), connect it, then redeploy.",
+  });
 
   checks.push({
     name: "Team password", ok: !!process.env.APP_PASSWORD || !process.env.VERCEL,

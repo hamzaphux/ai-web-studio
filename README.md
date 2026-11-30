@@ -47,6 +47,24 @@ Tested:
 **Not yet tested:** a real OpenRouter key, the plugin inside real Figma (whether Figma lets a plugin run scripts it
 receives; if not, the plugin now says so on the first board), and a project run on Vercel.
 
+## Customers, projects and files
+
+The data is laid out **customers → projects → documents → versions**:
+
+- **Customers** (sidebar → Customers): client companies. Every project belongs to one; pick it (or type a new one)
+  on the New project form, or move a project later from its Settings card. Projects from before customers existed
+  sit under **Unsorted**.
+- **Documents**: every .md an agent or the owner saves. Every save is a new version, and all versions are kept: a
+  document's page lists them, and any version can be viewed or downloaded.
+- **Files**: each document is also kept as a real file at `customers/<customer>/<project>/<path>`, for example
+  `customers/crumb-and-co/website-18bf/brief/PRD.md`. On Vercel that's **Vercel Blob, private** (connect a Blob store
+  in the project's Storage tab, then redeploy; Setup check shows it). On this computer it's `.data/files/`. The files
+  hold the latest version; the database holds every version.
+- **Downloads**: a project's or a whole customer's files as a zip, in the same folders, or one .md (any version).
+
+In Neon: `customers`, `projects` (with `customer_id`), `documents` (latest, one row per file) and
+`document_versions` (every save). The old `docs` table is copied into the new ones on first start and left in place.
+
 ## Choosing models
 
 **Models** (in the header) sets the model for each task: intake, research, IA, review, copy, moodboard, flows,
@@ -152,7 +170,8 @@ TEST_DATABASE_URL=postgres://user@127.0.0.1:5432/scratch npm run test:store
 | `src/lib/models.ts` | Built-in model per agent, how choices combine, and the OpenRouter client |
 | `src/lib/model-catalog.ts` | OpenRouter's model list, the task list on the Models page, form parsing |
 | `src/lib/tools.ts` | The tools agents call: documents, questions, fetching pages, Figma |
-| `src/lib/store.ts` | Postgres store, or a JSON file locally |
+| `src/lib/store.ts` | Postgres store, or a JSON file locally: customers, projects, documents and versions |
+| `src/lib/files.ts` | Saves each document as a file under customers/<customer>/<project>/ (Vercel Blob or .data/files) |
 | `src/app/` | Pages, server actions, the plugin's API routes |
 | `figma-plugin/` | The Figma plugin |
 | `scripts/` | Plugin build, the fake OpenRouter, and the store and plugin tests |

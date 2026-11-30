@@ -5,7 +5,8 @@ import { AGENTS } from "@/lib/agents";
 import { binding, usingMock } from "@/lib/models";
 import { figmaConnected } from "@/lib/figma";
 import type { AgentId, Gate, Project, Question } from "@/lib/types";
-import { answerQuestions, continueAfterCredits, continueWithoutFigma, decideGate, raiseBudget, stopProject } from "../../actions";
+import { answerQuestions, continueAfterCredits, continueWithoutFigma, decideGate, moveProject, raiseBudget, stopProject } from "../../actions";
+import { filePath } from "@/lib/files";
 import { StatusPill } from "@/components/StatusPill";
 import { SubmitButton } from "@/components/SubmitButton";
 import { AutoRefresh } from "@/components/AutoRefresh";
@@ -18,10 +19,11 @@ export default async function ProjectPage({ params }: PageProps<"/p/[id]">) {
   const store = db();
   const project = await store.getProject(id);
   if (!project) notFound();
-  const [questions, gates, docs, events, usage, jobs, team] = await Promise.all([
+  const [questions, gates, docs, events, usage, jobs, team, customers] = await Promise.all([
     store.listQuestions(id), store.listGates(id), store.listDocs(id), store.listEvents(id, 80), store.listUsage(id), store.listFigmaJobs(id),
-    store.getTeamSettings(),
+    store.getTeamSettings(), store.listCustomers(),
   ]);
+  const customer = customers.find((c) => c.id === project.customerId);
   const spent = usage.reduce((s, u) => s + u.costUsd, 0);
   const open = questions.filter((q) => q.status === "open").sort((a, b) => Number(b.blocking) - Number(a.blocking));
   const gate = project.wait?.kind === "gate" ? gates.find((g) => g.id === project.wait?.gateId) : undefined;
@@ -38,7 +40,10 @@ export default async function ProjectPage({ params }: PageProps<"/p/[id]">) {
   return (
     <div className="mx-auto w-full max-w-6xl px-4 py-8 sm:px-8">
       <AutoRefresh active={active} />
-      <Link href="/" className="text-sm text-ink-3 hover:text-ink">← Projects</Link>
+      <p className="text-sm text-ink-3">
+        <Link href="/" className="hover:text-ink">Projects</Link>
+        {customer && <> › <Link href={`/customers/${customer.id}`} className="hover:text-ink">{customer.name}</Link></>}
+      </p>
       <div className="mt-3 flex flex-wrap items-start justify-between gap-4">
         <div className="min-w-0">
           <h1 className="text-2xl font-semibold tracking-tight">{project.name}</h1>
@@ -70,7 +75,11 @@ export default async function ProjectPage({ params }: PageProps<"/p/[id]">) {
           </section>
 
           <section>
-            <h2 className="text-sm font-semibold uppercase tracking-wide text-ink-3">Documents</h2>
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
+              <h2 className="text-sm font-semibold uppercase tracking-wide text-ink-3">Documents</h2>
+              {docs.length > 0 && <a href={`/api/files/project/${id}`} className="text-xs text-ink-3 underline hover:text-ink">Download all (.zip)</a>}
+            </div>
+            {customer && <p className="mt-1 break-all font-mono text-xs text-ink-3">Files: {filePath(customer, project, "")}</p>}
             <div className="card mt-3 divide-y divide-line">
               {docs.length === 0 && <p className="p-4 text-sm text-ink-3">None yet.</p>}
               {docs.map((d) => (
@@ -145,6 +154,15 @@ export default async function ProjectPage({ params }: PageProps<"/p/[id]">) {
             <p className="mt-2">Reviews: {project.settings.reviewDepth === "every_deliverable" ? "every deliverable" : "before each gate"}</p>
             <p>Photos: {project.settings.photos}</p>
             <p>Scope: design only</p>
+            <form action={moveProject.bind(null, id)} className="mt-3 grid gap-1.5">
+              <label htmlFor="move-customer" className="font-medium text-ink">Customer</label>
+              <div className="flex gap-2">
+                <select id="move-customer" name="customerId" defaultValue={project.customerId} className="input min-w-0 flex-1 py-1.5 text-xs">
+                  {customers.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+                </select>
+                <SubmitButton ghost>Move</SubmitButton>
+              </div>
+            </form>
             <p>
               Models: {project.settings.models && Object.keys(project.settings.models).length
                 ? Object.entries(project.settings.models).map(([a, c]) => `${AGENTS[a as AgentId]?.title ?? a}: ${c?.model}`).join(" · ")

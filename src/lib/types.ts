@@ -22,8 +22,19 @@ export interface ProjectSettings {
   models?: ModelChoices;   // per-project overrides of the team's models
 }
 
+/** A client company. Projects belong to one; its files live under customers/<slug>/. */
+export interface Customer {
+  id: string;
+  slug: string;            // folder name for its files: crumb-and-co
+  name: string;
+  notes?: string;
+  createdAt: string;
+}
+
 export interface Project {
   id: string;
+  customerId: string;
+  slug?: string;           // folder name for its files under the customer: website-1a2b
   name: string;
   brief: string;
   links: string;
@@ -41,6 +52,9 @@ export interface Project {
   createdAt: string;
   updatedAt: string;
 }
+
+/** One saved version of a document. Every save is kept; Doc is the latest. */
+export interface DocVersion { version: number; author: AgentId | "owner"; createdAt: string }
 
 export interface Doc {
   projectId: string;

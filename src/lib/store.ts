@@ -2,17 +2,25 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { neon } from "@neondatabase/serverless";
-import type { Doc, EventRow, FigmaJob, Gate, Project, Question, TeamSettings, Usage } from "./types";
+import type { Customer, Doc, DocVersion, EventRow, FigmaJob, Gate, Project, Question, TeamSettings, Usage } from "./types";
 
 /**
  * The project store. On Vercel it is Postgres (Neon, from the Vercel Marketplace free tier), picked when
  * DATABASE_URL is set. Locally it is one JSON file in .data/, so the app runs with no setup at all.
- * Every row keeps its full object in a jsonb `data` column; the other columns are only for lookups.
+ *
+ * Shape: customers → projects → documents → document versions (every save kept). Documents and customers
+ * are plain columns; the other tables keep their full object in a jsonb `data` column with lookup columns.
  */
 export interface Store {
+  createCustomer(c: Customer): Promise<void>;
+  getCustomer(id: string): Promise<Customer | null>;
+  listCustomers(): Promise<Customer[]>;
+  updateCustomer(id: string, patch: Partial<Pick<Customer, "name" | "notes">>): Promise<Customer>;
+
   createProject(p: Project): Promise<void>;
   getProject(id: string): Promise<Project | null>;
-  listProjects(): Promise<Project[]>;
+  /** Newest first; only one customer's when customerId is given. */
+  listProjects(customerId?: string): Promise<Project[]>;
   updateProject(id: string, patch: Partial<Project>): Promise<Project>;
   projectByFigmaToken(token: string): Promise<Project | null>;
   projectByFigmaFile(fileKey: string): Promise<Project | null>;
@@ -20,6 +28,9 @@ export interface Store {
   putDoc(projectId: string, docPath: string, content: string, author: Doc["author"]): Promise<Doc>;
   getDoc(projectId: string, docPath: string): Promise<Doc | null>;
   listDocs(projectId: string): Promise<Doc[]>;
+  /** Newest first. */
+  listDocVersions(projectId: string, docPath: string): Promise<DocVersion[]>;
+  getDocVersion(projectId: string, docPath: string, version: number): Promise<Doc | null>;
 
   addQuestion(q: Omit<Question, "id" | "createdAt" | "status">): Promise<Question>;
   listQuestions(projectId: string): Promise<Question[]>;
@@ -46,21 +57,34 @@ export interface Store {
 
 const now = () => new Date().toISOString();
 
+/** Projects from before customers existed are filed here until someone moves them. */
+export const UNSORTED: Customer = { id: "unsorted", slug: "unsorted", name: "Unsorted", createdAt: "2026-11-30T00:00:00.000Z" };
+
 /* ---------------- Local JSON file store (development only) ---------------- */
 
 interface Db {
-  projects: Project[]; docs: Doc[]; questions: Question[]; gates: Gate[];
+  customers: Customer[]; projects: Project[]; docs: Doc[]; docVersions: Doc[]; questions: Question[]; gates: Gate[];
   events: EventRow[]; usage: Usage[]; figmaJobs: FigmaJob[]; settings?: TeamSettings;
 }
-const empty = (): Db => ({ projects: [], docs: [], questions: [], gates: [], events: [], usage: [], figmaJobs: [] });
+const empty = (): Db => ({ customers: [], projects: [], docs: [], docVersions: [], questions: [], gates: [], events: [], usage: [], figmaJobs: [] });
 
 class FileStore implements Store {
   private file = path.join(process.cwd(), ".data", "db.json");
   private chain: Promise<unknown> = Promise.resolve();
 
   private async read(): Promise<Db> {
-    try { return { ...empty(), ...JSON.parse(await fs.readFile(this.file, "utf8")) }; }
+    let db: Db;
+    try { db = { ...empty(), ...JSON.parse(await fs.readFile(this.file, "utf8")) }; }
     catch { return empty(); }
+    // Files from before customers and versions: file old projects under Unsorted, start each doc's history.
+    if (db.projects.some((p) => !p.customerId)) {
+      if (!db.customers.some((c) => c.id === UNSORTED.id)) db.customers.push(UNSORTED);
+      for (const p of db.projects) p.customerId ??= UNSORTED.id;
+    }
+    for (const d of db.docs) {
+      if (!db.docVersions.some((v) => v.projectId === d.projectId && v.path === d.path)) db.docVersions.push({ ...d });
+    }
+    return db;
   }
   /** Serialises every change in this process so two steps never overwrite each other. */
   private tx<T>(fn: (db: Db) => T | Promise<T>): Promise<T> {
@@ -77,9 +101,25 @@ class FileStore implements Store {
     return run;
   }
 
+  async createCustomer(c: Customer) { await this.tx((db) => { db.customers.push(c); }); }
+  async getCustomer(id: string) { return (await this.read()).customers.find((c) => c.id === id) ?? null; }
+  async listCustomers() { return (await this.read()).customers.sort((a, b) => a.name.localeCompare(b.name)); }
+  async updateCustomer(id: string, patch: Partial<Pick<Customer, "name" | "notes">>) {
+    return this.tx((db) => {
+      const c = db.customers.find((x) => x.id === id);
+      if (!c) throw new Error(`No customer ${id}`);
+      Object.assign(c, patch);
+      return c;
+    });
+  }
+
   async createProject(p: Project) { await this.tx((db) => { db.projects.push(p); }); }
   async getProject(id: string) { return (await this.read()).projects.find((p) => p.id === id) ?? null; }
-  async listProjects() { return (await this.read()).projects.sort((a, b) => b.createdAt.localeCompare(a.createdAt)); }
+  async listProjects(customerId?: string) {
+    return (await this.read()).projects
+      .filter((p) => !customerId || p.customerId === customerId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
   async updateProject(id: string, patch: Partial<Project>) {
     return this.tx((db) => {
       const p = db.projects.find((x) => x.id === id);
@@ -94,9 +134,9 @@ class FileStore implements Store {
   async putDoc(projectId: string, docPath: string, content: string, author: Doc["author"]) {
     return this.tx((db) => {
       const d = db.docs.find((x) => x.projectId === projectId && x.path === docPath);
-      if (d) { Object.assign(d, { content, author, version: d.version + 1, updatedAt: now() }); return d; }
-      const doc: Doc = { projectId, path: docPath, content, author, version: 1, updatedAt: now() };
-      db.docs.push(doc);
+      const doc: Doc = { projectId, path: docPath, content, author, version: (d?.version ?? 0) + 1, updatedAt: now() };
+      if (d) Object.assign(d, doc); else db.docs.push(doc);
+      db.docVersions.push({ ...doc });
       return doc;
     });
   }
@@ -105,6 +145,15 @@ class FileStore implements Store {
   }
   async listDocs(projectId: string) {
     return (await this.read()).docs.filter((x) => x.projectId === projectId).sort((a, b) => a.path.localeCompare(b.path));
+  }
+  async listDocVersions(projectId: string, docPath: string) {
+    return (await this.read()).docVersions
+      .filter((v) => v.projectId === projectId && v.path === docPath)
+      .sort((a, b) => b.version - a.version)
+      .map((v) => ({ version: v.version, author: v.author, createdAt: v.updatedAt }));
+  }
+  async getDocVersion(projectId: string, docPath: string, version: number) {
+    return (await this.read()).docVersions.find((v) => v.projectId === projectId && v.path === docPath && v.version === version) ?? null;
   }
 
   async addQuestion(q: Omit<Question, "id" | "createdAt" | "status">) {
@@ -194,6 +243,22 @@ export class PgStore implements Store {
         }
         await this.sql.query(`create unique index if not exists docs_path on docs (project_id, key)`);
         await this.sql.query(`create unique index if not exists projects_figma on projects (key)`);
+
+        // customers → projects → documents → document_versions
+        await this.sql.query(
+          `create table if not exists customers (id text primary key, slug text not null unique, name text not null, data jsonb not null, created_at timestamptz default now())`,
+        );
+        await this.sql.query(`alter table projects add column if not exists customer_id text`);
+        await this.sql.query(`create index if not exists projects_customer on projects (customer_id, created_at)`);
+        await this.sql.query(
+          `create table if not exists documents (project_id text not null, path text not null, version int not null, author text not null,
+             content text not null, updated_at timestamptz not null default now(), primary key (project_id, path))`,
+        );
+        await this.sql.query(
+          `create table if not exists document_versions (project_id text not null, path text not null, version int not null, author text not null,
+             content text not null, created_at timestamptz not null default now(), primary key (project_id, path, version))`,
+        );
+        await this.migrate();
         return;
       } catch (e) {
         // Two functions starting at once on a new database: "if not exists" is not race-safe in Postgres,
@@ -202,6 +267,30 @@ export class PgStore implements Store {
         if (!raced || attempt >= 5) throw e;
         await new Promise((r) => setTimeout(r, 150 * attempt));
       }
+    }
+  }
+  /**
+   * Moves data from before customers and versions, safely and repeatably: projects with no customer go under
+   * Unsorted, and every document in the old docs table gets its row and first version. The old table is kept.
+   */
+  private async migrate() {
+    await this.sql.query(
+      `insert into customers (id, slug, name, data) select $1, $2, $3, $4::jsonb
+       where exists (select 1 from projects where customer_id is null) on conflict do nothing`,
+      [UNSORTED.id, UNSORTED.slug, UNSORTED.name, JSON.stringify(UNSORTED)],
+    );
+    await this.sql.query(
+      `update projects set customer_id = $1, data = data || jsonb_build_object('customerId', $1::text) where customer_id is null`,
+      [UNSORTED.id],
+    );
+    for (const t of ["documents", "document_versions"]) {
+      const when = t === "documents" ? "updated_at" : "created_at";
+      await this.sql.query(
+        `insert into ${t} (project_id, path, version, author, content, ${when})
+         select project_id, key, coalesce((data->>'version')::int, 1), coalesce(data->>'author', 'owner'), coalesce(data->>'content', ''),
+                coalesce((data->>'updatedAt')::timestamptz, created_at)
+         from docs on conflict do nothing`,
+      );
     }
   }
   private async rows<T>(q: string, params: unknown[] = []): Promise<T[]> {
@@ -218,14 +307,40 @@ export class PgStore implements Store {
     );
   }
 
-  async createProject(p: Project) { await this.put("projects", p.id, p.id, p.figmaToken, p); }
+  async createCustomer(c: Customer) {
+    await this.init();
+    await this.sql.query(`insert into customers (id, slug, name, data) values ($1,$2,$3,$4)`, [c.id, c.slug, c.name, JSON.stringify(c)]);
+  }
+  async getCustomer(id: string) { return (await this.rows<Customer>(`select data from customers where id=$1`, [id]))[0] ?? null; }
+  async listCustomers() { return this.rows<Customer>(`select data from customers order by lower(name)`); }
+  async updateCustomer(id: string, patch: Partial<Pick<Customer, "name" | "notes">>) {
+    const c = await this.getCustomer(id);
+    if (!c) throw new Error(`No customer ${id}`);
+    const next = { ...c, ...patch };
+    await this.sql.query(`update customers set name=$2, data=$3 where id=$1`, [id, next.name, JSON.stringify(next)]);
+    return next;
+  }
+
+  private async putProject(p: Project) {
+    await this.init();
+    await this.sql.query(
+      `insert into projects (id, project_id, key, customer_id, data) values ($1,$1,$2,$3,$4)
+       on conflict (id) do update set data = excluded.data, key = excluded.key, customer_id = excluded.customer_id`,
+      [p.id, p.figmaToken, p.customerId, JSON.stringify(p)],
+    );
+  }
+  async createProject(p: Project) { await this.putProject(p); }
   async getProject(id: string) { return (await this.rows<Project>(`select data from projects where id=$1`, [id]))[0] ?? null; }
-  async listProjects() { return this.rows<Project>(`select data from projects order by created_at desc`); }
+  async listProjects(customerId?: string) {
+    return customerId
+      ? this.rows<Project>(`select data from projects where customer_id=$1 order by created_at desc`, [customerId])
+      : this.rows<Project>(`select data from projects order by created_at desc`);
+  }
   async updateProject(id: string, patch: Partial<Project>) {
     const p = await this.getProject(id);
     if (!p) throw new Error(`No project ${id}`);
     const next = { ...p, ...patch, updatedAt: now() };
-    await this.put("projects", id, id, next.figmaToken, next);
+    await this.putProject(next);
     return next;
   }
   async projectByFigmaToken(token: string) { return (await this.rows<Project>(`select data from projects where key=$1`, [token]))[0] ?? null; }
@@ -233,21 +348,58 @@ export class PgStore implements Store {
     return (await this.rows<Project>(`select data from projects where data->>'figmaFileKey' = $1 order by created_at desc limit 1`, [fileKey]))[0] ?? null;
   }
 
+  /** Every save becomes a new version; the documents row always holds the latest. */
   async putDoc(projectId: string, docPath: string, content: string, author: Doc["author"]) {
-    const old = await this.getDoc(projectId, docPath);
-    const doc: Doc = { projectId, path: docPath, content, author, version: (old?.version ?? 0) + 1, updatedAt: now() };
     await this.init();
-    await this.sql.query(
-      `insert into docs (id, project_id, key, data) values ($1,$2,$3,$4)
-       on conflict (project_id, key) do update set data = excluded.data`,
-      [randomUUID(), projectId, docPath, JSON.stringify(doc)],
-    );
-    return doc;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const r = (await this.sql.query(
+          `with v as (select coalesce(max(version), 0) + 1 as n from document_versions where project_id=$1 and path=$2)
+           insert into document_versions (project_id, path, version, author, content) select $1, $2, n, $3, $4 from v
+           returning version, created_at`,
+          [projectId, docPath, author, content],
+        )) as { version: number; created_at: string | Date }[];
+        const doc: Doc = { projectId, path: docPath, content, author, version: r[0].version, updatedAt: iso(r[0].created_at) };
+        await this.sql.query(
+          `insert into documents (project_id, path, version, author, content, updated_at) values ($1,$2,$3,$4,$5,$6)
+           on conflict (project_id, path) do update set version=excluded.version, author=excluded.author, content=excluded.content,
+             updated_at=excluded.updated_at where documents.version < excluded.version`,
+          [projectId, docPath, doc.version, author, content, doc.updatedAt],
+        );
+        return doc;
+      } catch (e) {
+        // Two agents saving the same file at once take the same next number; the loser takes the one after.
+        if (!/duplicate key/i.test((e as Error).message ?? "") || attempt >= 5) throw e;
+      }
+    }
   }
+  private docRow = (r: DocColumns): Doc => ({
+    projectId: r.project_id, path: r.path, content: r.content, author: r.author as Doc["author"], version: r.version,
+    updatedAt: iso(r.updated_at ?? r.created_at ?? new Date()),
+  });
   async getDoc(projectId: string, docPath: string) {
-    return (await this.rows<Doc>(`select data from docs where project_id=$1 and key=$2`, [projectId, docPath]))[0] ?? null;
+    await this.init();
+    const r = (await this.sql.query(`select * from documents where project_id=$1 and path=$2`, [projectId, docPath])) as DocColumns[];
+    return r[0] ? this.docRow(r[0]) : null;
   }
-  async listDocs(projectId: string) { return this.rows<Doc>(`select data from docs where project_id=$1 order by key`, [projectId]); }
+  async listDocs(projectId: string) {
+    await this.init();
+    return ((await this.sql.query(`select * from documents where project_id=$1 order by path`, [projectId])) as DocColumns[]).map(this.docRow);
+  }
+  async listDocVersions(projectId: string, docPath: string) {
+    await this.init();
+    const r = (await this.sql.query(
+      `select version, author, created_at from document_versions where project_id=$1 and path=$2 order by version desc`, [projectId, docPath],
+    )) as DocColumns[];
+    return r.map((x) => ({ version: x.version, author: x.author as Doc["author"], createdAt: iso(x.created_at ?? new Date()) }));
+  }
+  async getDocVersion(projectId: string, docPath: string, version: number) {
+    await this.init();
+    const r = (await this.sql.query(
+      `select * from document_versions where project_id=$1 and path=$2 and version=$3`, [projectId, docPath, version],
+    )) as DocColumns[];
+    return r[0] ? this.docRow(r[0]) : null;
+  }
 
   async addQuestion(q: Omit<Question, "id" | "createdAt" | "status">) {
     const row: Question = { ...q, id: randomUUID(), status: "open", createdAt: now() };
@@ -313,6 +465,12 @@ export class PgStore implements Store {
   async getTeamSettings() { return (await this.rows<TeamSettings>(`select data from settings where id='team'`))[0] ?? { models: {} }; }
   async putTeamSettings(s: TeamSettings) { await this.put("settings", "team", "team", null, s); }
 }
+
+interface DocColumns {
+  project_id: string; path: string; version: number; author: string; content: string;
+  updated_at?: string | Date; created_at?: string | Date;
+}
+const iso = (v: string | Date) => new Date(v).toISOString();
 
 /**
  * The Postgres connection string. Neon's Vercel integration names it DATABASE_URL, but a custom prefix

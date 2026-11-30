@@ -7,6 +7,7 @@ import { useState } from "react";
 const NAV = [
   // New project lives on the Projects page (its button), so the form keeps Projects highlighted.
   { href: "/", label: "Projects", icon: "projects", match: (p: string) => p === "/" || p === "/new" || p.startsWith("/p/") },
+  { href: "/customers", label: "Customers", icon: "customers", match: (p: string) => p.startsWith("/customers") },
   { href: "/models", label: "Models", icon: "models", match: (p: string) => p.startsWith("/models") },
   { href: "/setup", label: "Setup check", icon: "setup", match: (p: string) => p.startsWith("/setup") },
 ] as const;
@@ -83,6 +84,7 @@ export function Sidebar({ canSignOut, testMode }: { canSignOut: boolean; testMod
 function Icon({ name }: { name: string }) {
   const paths: Record<string, React.ReactNode> = {
     projects: <><rect x="3" y="4" width="18" height="6" rx="1.5" /><rect x="3" y="14" width="18" height="6" rx="1.5" /></>,
+    customers: <><circle cx="9" cy="8" r="3.5" /><path d="M2.5 20c.8-3.6 3.4-5.5 6.5-5.5s5.7 1.9 6.5 5.5" /><path d="M16 4.5a3.5 3.5 0 0 1 0 7M18.5 14.8c1.6.8 2.7 2.6 3 5.2" /></>,
     models: <><rect x="4" y="4" width="16" height="16" rx="3" /><path d="M9 9h6v6H9z" /><path d="M9 2v2M15 2v2M9 20v2M15 20v2M2 9h2M2 15h2M20 9h2M20 15h2" /></>,
     setup: <><path d="M9 12l2 2 4-4" /><circle cx="12" cy="12" r="9" /></>,
     signout: <><path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3" /><path d="M10 16l-4-4 4-4M6 12h10" /></>,
