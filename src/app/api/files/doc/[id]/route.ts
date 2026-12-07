@@ -1,8 +1,10 @@
 import { db } from "@/lib/store";
+import { ownProject, requireSession } from "@/lib/session";
 
 /** One document as a .md file: the latest, or ?v=<n> for an older version. */
 export async function GET(req: Request, { params }: RouteContext<"/api/files/doc/[id]">) {
   const { id } = await params;
+  await ownProject(await requireSession(), id);
   const url = new URL(req.url);
   const path = url.searchParams.get("path") ?? "";
   const v = Number(url.searchParams.get("v"));

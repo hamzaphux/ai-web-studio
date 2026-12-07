@@ -2,6 +2,7 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { db } from "@/lib/store";
 import { filePath } from "@/lib/files";
+import { ownProject, requireSession } from "@/lib/session";
 
 export const dynamic = "force-dynamic";
 
@@ -11,11 +12,11 @@ export default async function DocPage({ params, searchParams }: PageProps<"/p/[i
   const path = typeof sp.path === "string" ? sp.path : "";
   const v = Number(sp.v) || 0;
   const store = db();
-  const [latest, versions, project] = await Promise.all([
-    path ? store.getDoc(id, path) : null, path ? store.listDocVersions(id, path) : [], store.getProject(id),
-  ]);
+  const s = await requireSession();
+  const project = await ownProject(s, id);
+  const [latest, versions] = await Promise.all([path ? store.getDoc(id, path) : null, path ? store.listDocVersions(id, path) : []]);
   const doc = v && v !== latest?.version ? await store.getDocVersion(id, path, v) : latest;
-  if (!doc || !latest || !project) notFound();
+  if (!doc || !latest) notFound();
   const customer = await store.getCustomer(project.customerId);
   const q = (n?: number) => `?path=${encodeURIComponent(path)}${n ? `&v=${n}` : ""}`;
   const old = doc.version !== latest.version;
@@ -32,7 +33,7 @@ export default async function DocPage({ params, searchParams }: PageProps<"/p/[i
           <p className="mt-1 text-xs text-ink-3">
             Version {doc.version}{old ? ` (latest is ${latest.version})` : ""} · by {doc.author} · {new Date(doc.updatedAt).toLocaleString()}
           </p>
-          {customer && <p className="mt-1 break-all font-mono text-xs text-ink-3">File: {filePath(customer, project, path)}</p>}
+          {customer && <p className="mt-1 break-all font-mono text-xs text-ink-3">File: {filePath(s.workspace, customer, project, path)}</p>}
         </div>
         <a href={`/api/files/doc/${id}${q(old ? doc.version : undefined)}`} className="btn-ghost">Download .md</a>
       </div>

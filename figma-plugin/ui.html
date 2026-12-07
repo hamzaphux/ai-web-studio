@@ -44,8 +44,8 @@
   <ul id="log"></ul>
 <script>
   const $ = (id) => document.getElementById(id);
-  const BAKED = window.AIWS || null; // { server, key } written in by the studio's download
-  let timer = null, busy = false, server = "", token = "", key = "", projectId = "", fileKey = null;
+  const BAKED = window.AIWS || null; // { server, key, workspace } written in by the studio's download
+  let timer = null, busy = false, server = "", token = "", key = "", workspace = "", projectId = "", fileKey = null;
 
   const say = (text, cls) => { $("status").textContent = text; $("status").className = cls || ""; };
   const note = (text, cls) => {
@@ -59,7 +59,7 @@
       if (!r.ok) { const e = new Error(j.error || `Error ${r.status}`); e.code = j.code; throw e; }
       return j;
     });
-  const who = () => (BAKED ? { key, projectId } : { token });
+  const who = () => (BAKED ? { key, workspace, projectId } : { token });
 
   function stopPolling() { clearInterval(timer); timer = null; }
   function startPolling() { stopPolling(); poll(); timer = setInterval(poll, 3000); }
@@ -87,7 +87,7 @@
     $("linked").hidden = true;
     say("Looking for this file's project…");
     try {
-      const r = await post("/api/figma/link", { key, fileKey });
+      const r = await post("/api/figma/link", { key, workspace, fileKey });
       if (r.match) return link(r.match.id);
       $("choices").innerHTML = "";
       for (const p of r.projects) {
@@ -108,7 +108,7 @@
 
   async function link(id) {
     try {
-      const r = await post("/api/figma/link", { key, projectId: id, fileKey });
+      const r = await post("/api/figma/link", { key, workspace, projectId: id, fileKey });
       projectId = r.project.id;
       toMain({ type: "link", projectId });
       $("picker").hidden = true;
@@ -128,7 +128,7 @@
     if (m.type === "init") {
       fileKey = m.fileKey || null;
       if (BAKED) {
-        server = String(BAKED.server).replace(/\/+$/, ""); key = BAKED.key;
+        server = String(BAKED.server).replace(/\/+$/, ""); key = BAKED.key; workspace = BAKED.workspace || "";
         projectId = m.projectId || "";
         if (projectId) startPolling(); else showPicker();
       } else {

@@ -47,6 +47,42 @@ Tested:
 **Not yet tested:** a real OpenRouter key, the plugin inside real Figma (whether Figma lets a plugin run scripts it
 receives; if not, the plugin now says so on the first board), and a project run on Vercel.
 
+## Accounts and workspaces (selling it)
+
+The product is multi-tenant: **workspace → customers → projects → files**, and nothing is shared between workspaces.
+
+- **Accounts are Clerk** (`@clerk/nextjs`). People sign up themselves (email + password or Google), then create or join
+  a **workspace**, which is a Clerk organization: its admins invite members and manage roles under **Workspace**.
+  Clerk's free plan covers 100 workspaces of up to 20 members. Without Clerk keys the app falls back to the single
+  team password with one workspace, which is how it runs locally.
+- **Every page, action, download and API route** loads the signed-in workspace (`src/lib/session.ts`) and only reads
+  that workspace's data; another workspace's project or customer is a 404. The Figma plugin each workspace
+  downloads carries that workspace's own key, so it can't reach other workspaces either.
+- **AI billing:** the platform's one OpenRouter key pays. Each workspace has a monthly limit (new ones start at
+  `DEFAULT_WORKSPACE_LIMIT_USD`, default $25); when it's reached, its projects pause until the limit is raised or the
+  month turns. Spend is tracked per workspace, ready for charging later.
+- **Platform admins** (`PLATFORM_ADMIN_EMAILS`, comma-separated, verified emails) see **Admin** (every workspace, its
+  spend, its limit) and **Setup check**. Data from before accounts sits in a "My workspace" (`default`) workspace
+  until an admin moves it into their own from the Admin page.
+- Model choices (Models page) are per workspace.
+
+**Set up Clerk:** Vercel → the project → Integrations / Marketplace → **Clerk** (adds `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY`
+and `CLERK_SECRET_KEY`). In the Clerk dashboard: turn on **Organizations**, keep **Allow personal accounts** off (so
+every user works in a workspace), and enable Google if wanted. Add `PLATFORM_ADMIN_EMAILS` in Vercel. Redeploy.
+
+## A project never closes by itself
+
+After the design handover a project is **Delivered · open for changes**, not done. The client can ask for more at
+any stage, and each request is a **Change** (revise something delivered) or an **Update** (add something new),
+sent from the project page's "Changes and updates" box, optionally naming the area (copy, IA, hi-fi...); otherwise
+the orchestrator decides which agent does it.
+
+- **During the pipeline** a request is done before the next gate, and that gate reviews it.
+- **After delivery** the studio does it straight away and posts it as a change for approval; "Ask for changes" goes
+  another round. Each request keeps its own record (`changes/CR-001.md`, its plan and its post).
+- **Mark as done** is the owner's choice and only a label: a new request reopens the project. **Reopen** also brings
+  back projects that were stopped, failed, or finished before this (it starts a rework run).
+
 ## Customers, projects and files
 
 The data is laid out **customers → projects → documents → versions**:
@@ -56,13 +92,13 @@ The data is laid out **customers → projects → documents → versions**:
   sit under **Unsorted**.
 - **Documents**: every .md an agent or the owner saves. Every save is a new version, and all versions are kept: a
   document's page lists them, and any version can be viewed or downloaded.
-- **Files**: each document is also kept as a real file at `customers/<customer>/<project>/<path>`, for example
-  `customers/crumb-and-co/website-18bf/brief/PRD.md`. On Vercel that's **Vercel Blob, private** (connect a Blob store
+- **Files**: each document is also kept as a real file at `workspaces/<workspace>/customers/<customer>/<project>/<path>`,
+  for example `workspaces/phoenux/customers/crumb-and-co/website-18bf/brief/PRD.md`. On Vercel that's **Vercel Blob, private** (connect a Blob store
   in the project's Storage tab, then redeploy; Setup check shows it). On this computer it's `.data/files/`. The files
   hold the latest version; the database holds every version.
 - **Downloads**: a project's or a whole customer's files as a zip, in the same folders, or one .md (any version).
 
-In Neon: `customers`, `projects` (with `customer_id`), `documents` (latest, one row per file) and
+In Neon: `workspaces`, `customers` (with `workspace_id`), `projects` (with `workspace_id` and `customer_id`), `documents` (latest, one row per file) and
 `document_versions` (every save). The old `docs` table is copied into the new ones on first start and left in place.
 
 ## Choosing models

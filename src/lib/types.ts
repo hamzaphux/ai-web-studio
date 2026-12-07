@@ -4,7 +4,7 @@ export type AgentId =
   | "orchestrator" | "intake" | "research" | "ia" | "copy" | "moodboard" | "flow" | "wireframe"
   | "brand" | "visual" | "graphics" | "reviewer" | "designqa" | "dev" | "buildqa";
 
-export type GateId = "brief" | "brand" | "design" | "launch";
+export type GateId = "brief" | "brand" | "design" | "launch" | "change";
 
 /** A model choice for one agent: the OpenRouter model id, and whether it gets live web search. */
 export interface ModelChoice { model?: string; web?: boolean }
@@ -22,9 +22,22 @@ export interface ProjectSettings {
   models?: ModelChoices;   // per-project overrides of the team's models
 }
 
-/** A client company. Projects belong to one; its files live under customers/<slug>/. */
+/**
+ * A buyer's account: one company or person using the product, with its own members (Clerk organization),
+ * customers, projects, files, model choices and AI spending limit. Nothing is shared between workspaces.
+ */
+export interface Workspace {
+  id: string;              // the Clerk organization id, or "default" without Clerk
+  slug: string;            // folder name for its files: workspaces/<slug>/
+  name: string;
+  monthlyLimitUsd: number; // AI spend allowed per calendar month across all its projects
+  createdAt: string;
+}
+
+/** A client company of a workspace. Projects belong to one; its files live under customers/<slug>/. */
 export interface Customer {
   id: string;
+  workspaceId: string;
   slug: string;            // folder name for its files: crumb-and-co
   name: string;
   notes?: string;
@@ -33,6 +46,7 @@ export interface Customer {
 
 export interface Project {
   id: string;
+  workspaceId: string;
   customerId: string;
   slug?: string;           // folder name for its files under the customer: website-1a2b
   name: string;
@@ -40,14 +54,15 @@ export interface Project {
   links: string;
   settings: ProjectSettings;
   phase: string;           // what the pipeline is doing now, in plain words
-  status: "running" | "waiting" | "done" | "failed" | "stopped";
+  /** delivered = the handover is ready and the project stays open for changes; only the owner marks it done. */
+  status: "running" | "waiting" | "delivered" | "done" | "failed" | "stopped";
   runId?: string;
   figmaToken: string;      // what the Figma plugin uses to pick up this project's build jobs
   figmaSeenAt?: string;    // last time the plugin checked in
   figmaFileKey?: string;   // the Figma file this project builds in (from the link, or set when the plugin links a file)
   budgetUsd: number;       // stop asking models once spend reaches this
   /** The hook the pipeline is paused on, so the API knows what to resume. */
-  wait?: { kind: "answers" | "gate" | "budget" | "credits" | "figma"; token: string; gateId?: string; note?: string };
+  wait?: { kind: "answers" | "gate" | "budget" | "credits" | "figma" | "limit" | "request"; token: string; gateId?: string; note?: string };
   error?: string;
   createdAt: string;
   updatedAt: string;
@@ -79,6 +94,23 @@ export interface Question {
   status: "open" | "answered";
   answer?: string;
   createdAt: string;
+}
+
+/**
+ * A change or update the owner asks for, at any stage. During the pipeline it's handled before the next
+ * gate; after delivery the studio does it straight away and posts it for approval.
+ */
+export interface ChangeRequest {
+  id: string;
+  projectId: string;
+  ref: string;             // CR-001
+  kind: "change" | "update"; // change = revise delivered work; update = add something new
+  text: string;
+  area: AgentId | "auto";  // which agent does it; auto = the orchestrator decides
+  agent?: AgentId;         // who did it
+  status: "open" | "working" | "review" | "done";
+  createdAt: string;
+  doneAt?: string;
 }
 
 export interface Gate {

@@ -1,10 +1,11 @@
 import { db } from "@/lib/store";
+import { ownCustomer, requireSession } from "@/lib/session";
 import { zipProjects, zipResponse } from "@/lib/downloads";
 
-/** All of a customer's project files as one zip. Signed-in only (the proxy guards /api). */
+/** All of a customer's project files as one zip. Only for members of the customer's workspace. */
 export async function GET(_req: Request, { params }: RouteContext<"/api/files/customer/[id]">) {
   const { id } = await params;
-  const customer = await db().getCustomer(id);
-  if (!customer) return new Response("No such customer", { status: 404 });
-  return zipResponse(await zipProjects(customer, await db().listProjects(id)), customer.slug);
+  const s = await requireSession();
+  const customer = await ownCustomer(s, id);
+  return zipResponse(await zipProjects(s.workspace, customer, await db().listProjects(s.workspace.id, id)), customer.slug);
 }

@@ -2,28 +2,39 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { neon } from "@neondatabase/serverless";
-import type { Customer, Doc, DocVersion, EventRow, FigmaJob, Gate, Project, Question, TeamSettings, Usage } from "./types";
+import type { ChangeRequest, Customer, Doc, DocVersion, EventRow, FigmaJob, Gate, Project, Question, TeamSettings, Usage, Workspace } from "./types";
 
 /**
  * The project store. On Vercel it is Postgres (Neon, from the Vercel Marketplace free tier), picked when
  * DATABASE_URL is set. Locally it is one JSON file in .data/, so the app runs with no setup at all.
  *
- * Shape: customers → projects → documents → document versions (every save kept). Documents and customers
- * are plain columns; the other tables keep their full object in a jsonb `data` column with lookup columns.
+ * Shape: workspaces → customers → projects → documents → document versions (every save kept). Every
+ * list is scoped to one workspace; a record fetched by id is checked against the caller's workspace by the
+ * caller (see src/lib/session.ts). Documents are plain columns; the other tables keep their full object in
+ * a jsonb `data` column with lookup columns.
  */
 export interface Store {
+  createWorkspace(w: Workspace): Promise<void>;
+  getWorkspace(id: string): Promise<Workspace | null>;
+  listWorkspaces(): Promise<Workspace[]>;
+  updateWorkspace(id: string, patch: Partial<Pick<Workspace, "name" | "monthlyLimitUsd">>): Promise<Workspace>;
+  /** Moves every customer and project (and the settings) of one workspace to another. */
+  moveWorkspaceData(fromId: string, toId: string): Promise<void>;
+  /** AI spend of all the workspace's projects since a time. */
+  workspaceSpend(workspaceId: string, since: string): Promise<number>;
+
   createCustomer(c: Customer): Promise<void>;
   getCustomer(id: string): Promise<Customer | null>;
-  listCustomers(): Promise<Customer[]>;
+  listCustomers(workspaceId: string): Promise<Customer[]>;
   updateCustomer(id: string, patch: Partial<Pick<Customer, "name" | "notes">>): Promise<Customer>;
 
   createProject(p: Project): Promise<void>;
   getProject(id: string): Promise<Project | null>;
   /** Newest first; only one customer's when customerId is given. */
-  listProjects(customerId?: string): Promise<Project[]>;
+  listProjects(workspaceId: string, customerId?: string): Promise<Project[]>;
   updateProject(id: string, patch: Partial<Project>): Promise<Project>;
   projectByFigmaToken(token: string): Promise<Project | null>;
-  projectByFigmaFile(fileKey: string): Promise<Project | null>;
+  projectByFigmaFile(workspaceId: string, fileKey: string): Promise<Project | null>;
 
   putDoc(projectId: string, docPath: string, content: string, author: Doc["author"]): Promise<Doc>;
   getDoc(projectId: string, docPath: string): Promise<Doc | null>;
@@ -35,6 +46,10 @@ export interface Store {
   addQuestion(q: Omit<Question, "id" | "createdAt" | "status">): Promise<Question>;
   listQuestions(projectId: string): Promise<Question[]>;
   answerQuestion(id: string, answer: string): Promise<Question>;
+
+  addChangeRequest(c: Omit<ChangeRequest, "id" | "ref" | "createdAt" | "status">): Promise<ChangeRequest>;
+  listChangeRequests(projectId: string): Promise<ChangeRequest[]>;
+  updateChangeRequest(id: string, patch: Partial<ChangeRequest>): Promise<ChangeRequest>;
 
   addGate(g: Omit<Gate, "id" | "createdAt" | "status">): Promise<Gate>;
   listGates(projectId: string): Promise<Gate[]>;
@@ -51,22 +66,29 @@ export interface Store {
   finishFigmaJob(id: string, status: "done" | "failed" | "skipped", result: string): Promise<FigmaJob>;
   listFigmaJobs(projectId: string): Promise<FigmaJob[]>;
 
-  getTeamSettings(): Promise<TeamSettings>;
-  putTeamSettings(s: TeamSettings): Promise<void>;
+  getTeamSettings(workspaceId: string): Promise<TeamSettings>;
+  putTeamSettings(workspaceId: string, s: TeamSettings): Promise<void>;
 }
 
 const now = () => new Date().toISOString();
 
+/** Data from before workspaces lives here until its owner claims it into their own workspace. */
+export const DEFAULT_WORKSPACE: Workspace = {
+  id: "default", slug: "default", name: "My workspace", monthlyLimitUsd: 50, createdAt: "2026-11-30T00:00:00.000Z",
+};
 /** Projects from before customers existed are filed here until someone moves them. */
-export const UNSORTED: Customer = { id: "unsorted", slug: "unsorted", name: "Unsorted", createdAt: "2026-11-30T00:00:00.000Z" };
+export const UNSORTED: Customer = { id: "unsorted", workspaceId: DEFAULT_WORKSPACE.id, slug: "unsorted", name: "Unsorted", createdAt: "2026-11-30T00:00:00.000Z" };
+const monthStart = () => { const d = new Date(); return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1)).toISOString(); };
+export { monthStart };
 
 /* ---------------- Local JSON file store (development only) ---------------- */
 
 interface Db {
-  customers: Customer[]; projects: Project[]; docs: Doc[]; docVersions: Doc[]; questions: Question[]; gates: Gate[];
+  workspaces: Workspace[]; settingsByWorkspace: Record<string, TeamSettings>;
+  customers: Customer[]; projects: Project[]; changeRequests: ChangeRequest[]; docs: Doc[]; docVersions: Doc[]; questions: Question[]; gates: Gate[];
   events: EventRow[]; usage: Usage[]; figmaJobs: FigmaJob[]; settings?: TeamSettings;
 }
-const empty = (): Db => ({ customers: [], projects: [], docs: [], docVersions: [], questions: [], gates: [], events: [], usage: [], figmaJobs: [] });
+const empty = (): Db => ({ workspaces: [], settingsByWorkspace: {}, customers: [], projects: [], changeRequests: [], docs: [], docVersions: [], questions: [], gates: [], events: [], usage: [], figmaJobs: [] });
 
 class FileStore implements Store {
   private file = path.join(process.cwd(), ".data", "db.json");
@@ -76,11 +98,17 @@ class FileStore implements Store {
     let db: Db;
     try { db = { ...empty(), ...JSON.parse(await fs.readFile(this.file, "utf8")) }; }
     catch { return empty(); }
-    // Files from before customers and versions: file old projects under Unsorted, start each doc's history.
+    // Files from before customers, workspaces and versions: file old data under the defaults.
     if (db.projects.some((p) => !p.customerId)) {
       if (!db.customers.some((c) => c.id === UNSORTED.id)) db.customers.push(UNSORTED);
       for (const p of db.projects) p.customerId ??= UNSORTED.id;
     }
+    if (db.customers.some((c) => !c.workspaceId) || db.projects.some((p) => !p.workspaceId)) {
+      if (!db.workspaces.some((w) => w.id === DEFAULT_WORKSPACE.id)) db.workspaces.push(DEFAULT_WORKSPACE);
+      for (const c of db.customers) c.workspaceId ??= DEFAULT_WORKSPACE.id;
+      for (const p of db.projects) p.workspaceId ??= DEFAULT_WORKSPACE.id;
+    }
+    if (db.settings && !db.settingsByWorkspace[DEFAULT_WORKSPACE.id]) db.settingsByWorkspace[DEFAULT_WORKSPACE.id] = db.settings;
     for (const d of db.docs) {
       if (!db.docVersions.some((v) => v.projectId === d.projectId && v.path === d.path)) db.docVersions.push({ ...d });
     }
@@ -101,9 +129,40 @@ class FileStore implements Store {
     return run;
   }
 
+  async createWorkspace(w: Workspace) { await this.tx((db) => { if (!db.workspaces.some((x) => x.id === w.id)) db.workspaces.push(w); }); }
+  async getWorkspace(id: string) { return (await this.read()).workspaces.find((w) => w.id === id) ?? null; }
+  async listWorkspaces() { return (await this.read()).workspaces.sort((a, b) => a.name.localeCompare(b.name)); }
+  async updateWorkspace(id: string, patch: Partial<Pick<Workspace, "name" | "monthlyLimitUsd">>) {
+    return this.tx((db) => {
+      const w = db.workspaces.find((x) => x.id === id);
+      if (!w) throw new Error(`No workspace ${id}`);
+      Object.assign(w, patch);
+      return w;
+    });
+  }
+  async moveWorkspaceData(fromId: string, toId: string) {
+    await this.tx((db) => {
+      const taken = new Set(db.customers.filter((c) => c.workspaceId === toId).map((c) => c.slug));
+      for (const c of db.customers) {
+        if (c.workspaceId !== fromId) continue;
+        if (taken.has(c.slug)) c.slug = `${c.slug}-${c.id.slice(0, 4)}`; // keep folder names unique in the target
+        c.workspaceId = toId;
+      }
+      for (const p of db.projects) if (p.workspaceId === fromId) p.workspaceId = toId;
+      if (db.settingsByWorkspace[fromId] && !db.settingsByWorkspace[toId]) db.settingsByWorkspace[toId] = db.settingsByWorkspace[fromId];
+    });
+  }
+  async workspaceSpend(workspaceId: string, since: string) {
+    const db = await this.read();
+    const ids = new Set(db.projects.filter((p) => p.workspaceId === workspaceId).map((p) => p.id));
+    return db.usage.filter((u) => ids.has(u.projectId) && u.at >= since).reduce((s, u) => s + u.costUsd, 0);
+  }
+
   async createCustomer(c: Customer) { await this.tx((db) => { db.customers.push(c); }); }
   async getCustomer(id: string) { return (await this.read()).customers.find((c) => c.id === id) ?? null; }
-  async listCustomers() { return (await this.read()).customers.sort((a, b) => a.name.localeCompare(b.name)); }
+  async listCustomers(workspaceId: string) {
+    return (await this.read()).customers.filter((c) => c.workspaceId === workspaceId).sort((a, b) => a.name.localeCompare(b.name));
+  }
   async updateCustomer(id: string, patch: Partial<Pick<Customer, "name" | "notes">>) {
     return this.tx((db) => {
       const c = db.customers.find((x) => x.id === id);
@@ -115,9 +174,9 @@ class FileStore implements Store {
 
   async createProject(p: Project) { await this.tx((db) => { db.projects.push(p); }); }
   async getProject(id: string) { return (await this.read()).projects.find((p) => p.id === id) ?? null; }
-  async listProjects(customerId?: string) {
+  async listProjects(workspaceId: string, customerId?: string) {
     return (await this.read()).projects
-      .filter((p) => !customerId || p.customerId === customerId)
+      .filter((p) => p.workspaceId === workspaceId && (!customerId || p.customerId === customerId))
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
   async updateProject(id: string, patch: Partial<Project>) {
@@ -129,7 +188,9 @@ class FileStore implements Store {
     });
   }
   async projectByFigmaToken(token: string) { return (await this.read()).projects.find((p) => p.figmaToken === token) ?? null; }
-  async projectByFigmaFile(fileKey: string) { return (await this.listProjects()).find((p) => p.figmaFileKey === fileKey) ?? null; }
+  async projectByFigmaFile(workspaceId: string, fileKey: string) {
+    return (await this.listProjects(workspaceId)).find((p) => p.figmaFileKey === fileKey) ?? null;
+  }
 
   async putDoc(projectId: string, docPath: string, content: string, author: Doc["author"]) {
     return this.tx((db) => {
@@ -166,6 +227,26 @@ class FileStore implements Store {
       if (!q) throw new Error("No such question");
       Object.assign(q, { answer, status: "answered" });
       return q;
+    });
+  }
+
+  async addChangeRequest(c: Omit<ChangeRequest, "id" | "ref" | "createdAt" | "status">) {
+    return this.tx((db) => {
+      const n = db.changeRequests.filter((x) => x.projectId === c.projectId).length + 1;
+      const row: ChangeRequest = { ...c, id: randomUUID(), ref: `CR-${String(n).padStart(3, "0")}`, status: "open", createdAt: now() };
+      db.changeRequests.push(row);
+      return row;
+    });
+  }
+  async listChangeRequests(projectId: string) {
+    return (await this.read()).changeRequests.filter((c) => c.projectId === projectId).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  }
+  async updateChangeRequest(id: string, patch: Partial<ChangeRequest>) {
+    return this.tx((db) => {
+      const c = db.changeRequests.find((x) => x.id === id);
+      if (!c) throw new Error("No such change request");
+      Object.assign(c, patch);
+      return c;
     });
   }
 
@@ -211,13 +292,13 @@ class FileStore implements Store {
   }
   async listFigmaJobs(projectId: string) { return (await this.read()).figmaJobs.filter((j) => j.projectId === projectId); }
 
-  async getTeamSettings() { return (await this.read()).settings ?? { models: {} }; }
-  async putTeamSettings(s: TeamSettings) { await this.tx((db) => { db.settings = s; }); }
+  async getTeamSettings(workspaceId: string) { return (await this.read()).settingsByWorkspace[workspaceId] ?? { models: {} }; }
+  async putTeamSettings(workspaceId: string, s: TeamSettings) { await this.tx((db) => { db.settingsByWorkspace[workspaceId] = s; }); }
 }
 
 /* ---------------- Postgres store (Neon on Vercel) ---------------- */
 
-const TABLES = ["projects", "docs", "questions", "gates", "events", "usage", "figma_jobs", "settings"] as const;
+const TABLES = ["projects", "docs", "questions", "gates", "events", "usage", "figma_jobs", "settings", "change_requests"] as const;
 
 /** The one call PgStore makes. Neon's HTTP driver provides it; tests pass a node-postgres client instead. */
 export interface Sql { query(text: string, params?: unknown[]): Promise<unknown[]> }
@@ -244,10 +325,18 @@ export class PgStore implements Store {
         await this.sql.query(`create unique index if not exists docs_path on docs (project_id, key)`);
         await this.sql.query(`create unique index if not exists projects_figma on projects (key)`);
 
-        // customers → projects → documents → document_versions
+        // workspaces → customers → projects → documents → document_versions
         await this.sql.query(
-          `create table if not exists customers (id text primary key, slug text not null unique, name text not null, data jsonb not null, created_at timestamptz default now())`,
+          `create table if not exists workspaces (id text primary key, slug text not null unique, name text not null, data jsonb not null, created_at timestamptz default now())`,
         );
+        await this.sql.query(
+          `create table if not exists customers (id text primary key, slug text not null, name text not null, data jsonb not null, created_at timestamptz default now())`,
+        );
+        await this.sql.query(`alter table customers add column if not exists workspace_id text`);
+        await this.sql.query(`alter table customers drop constraint if exists customers_slug_key`); // slugs are unique per workspace now
+        await this.sql.query(`create unique index if not exists customers_workspace_slug on customers (workspace_id, slug)`);
+        await this.sql.query(`alter table projects add column if not exists workspace_id text`);
+        await this.sql.query(`create index if not exists projects_workspace on projects (workspace_id, created_at)`);
         await this.sql.query(`alter table projects add column if not exists customer_id text`);
         await this.sql.query(`create index if not exists projects_customer on projects (customer_id, created_at)`);
         await this.sql.query(
@@ -274,15 +363,33 @@ export class PgStore implements Store {
    * Unsorted, and every document in the old docs table gets its row and first version. The old table is kept.
    */
   private async migrate() {
+    // Before workspaces: everything belongs to the default workspace until its owner claims it.
+    await this.sql.query(
+      `insert into workspaces (id, slug, name, data) select $1, $2, $3, $4::jsonb
+       where exists (select 1 from projects where workspace_id is null) or exists (select 1 from customers where workspace_id is null)
+          or exists (select 1 from settings where id = 'team')
+       on conflict do nothing`,
+      [DEFAULT_WORKSPACE.id, DEFAULT_WORKSPACE.slug, DEFAULT_WORKSPACE.name, JSON.stringify(DEFAULT_WORKSPACE)],
+    );
+    await this.sql.query(
+      `insert into settings (id, project_id, key, data) select 'team:' || $1, $1, 'team', data from settings where id = 'team' on conflict do nothing`,
+      [DEFAULT_WORKSPACE.id],
+    );
     await this.sql.query(
       `insert into customers (id, slug, name, data) select $1, $2, $3, $4::jsonb
        where exists (select 1 from projects where customer_id is null) on conflict do nothing`,
-      [UNSORTED.id, UNSORTED.slug, UNSORTED.name, JSON.stringify(UNSORTED)],
+      [UNSORTED.id, UNSORTED.slug, UNSORTED.name, JSON.stringify({ ...UNSORTED, workspaceId: undefined })],
     );
     await this.sql.query(
       `update projects set customer_id = $1, data = data || jsonb_build_object('customerId', $1::text) where customer_id is null`,
       [UNSORTED.id],
     );
+    for (const t of ["customers", "projects"]) {
+      await this.sql.query(
+        `update ${t} set workspace_id = $1, data = data || jsonb_build_object('workspaceId', $1::text) where workspace_id is null`,
+        [DEFAULT_WORKSPACE.id],
+      );
+    }
     for (const t of ["documents", "document_versions"]) {
       const when = t === "documents" ? "updated_at" : "created_at";
       await this.sql.query(
@@ -307,12 +414,51 @@ export class PgStore implements Store {
     );
   }
 
+  async createWorkspace(w: Workspace) {
+    await this.init();
+    await this.sql.query(`insert into workspaces (id, slug, name, data) values ($1,$2,$3,$4) on conflict (id) do nothing`, [w.id, w.slug, w.name, JSON.stringify(w)]);
+  }
+  async getWorkspace(id: string) { return (await this.rows<Workspace>(`select data from workspaces where id=$1`, [id]))[0] ?? null; }
+  async listWorkspaces() { return this.rows<Workspace>(`select data from workspaces order by lower(name)`); }
+  async updateWorkspace(id: string, patch: Partial<Pick<Workspace, "name" | "monthlyLimitUsd">>) {
+    const w = await this.getWorkspace(id);
+    if (!w) throw new Error(`No workspace ${id}`);
+    const next = { ...w, ...patch };
+    await this.sql.query(`update workspaces set name=$2, data=$3 where id=$1`, [id, next.name, JSON.stringify(next)]);
+    return next;
+  }
+  async moveWorkspaceData(fromId: string, toId: string) {
+    await this.init();
+    // A moved customer whose folder name the target already uses gets a unique one (acme → acme-1a2b).
+    await this.sql.query(
+      `update customers c set slug = c.slug || '-' || substr(c.id, 1, 4), data = c.data || jsonb_build_object('slug', c.slug || '-' || substr(c.id, 1, 4))
+       where c.workspace_id = $1 and exists (select 1 from customers t where t.workspace_id = $2 and t.slug = c.slug)`,
+      [fromId, toId],
+    );
+    for (const t of ["customers", "projects"]) {
+      await this.sql.query(`update ${t} set workspace_id=$2, data = data || jsonb_build_object('workspaceId', $2::text) where workspace_id=$1`, [fromId, toId]);
+    }
+    await this.sql.query(
+      `insert into settings (id, project_id, key, data) select 'team:' || $2, $2, 'team', data from settings where id = 'team:' || $1 on conflict do nothing`,
+      [fromId, toId],
+    );
+  }
+  async workspaceSpend(workspaceId: string, since: string) {
+    await this.init();
+    const r = (await this.sql.query(
+      `select coalesce(sum((u.data->>'costUsd')::float8), 0) as s from usage u join projects p on p.id = u.project_id
+       where p.workspace_id = $1 and u.created_at >= $2`,
+      [workspaceId, since],
+    )) as { s: number | string }[];
+    return Number(r[0]?.s ?? 0);
+  }
+
   async createCustomer(c: Customer) {
     await this.init();
-    await this.sql.query(`insert into customers (id, slug, name, data) values ($1,$2,$3,$4)`, [c.id, c.slug, c.name, JSON.stringify(c)]);
+    await this.sql.query(`insert into customers (id, workspace_id, slug, name, data) values ($1,$2,$3,$4,$5)`, [c.id, c.workspaceId, c.slug, c.name, JSON.stringify(c)]);
   }
   async getCustomer(id: string) { return (await this.rows<Customer>(`select data from customers where id=$1`, [id]))[0] ?? null; }
-  async listCustomers() { return this.rows<Customer>(`select data from customers order by lower(name)`); }
+  async listCustomers(workspaceId: string) { return this.rows<Customer>(`select data from customers where workspace_id=$1 order by lower(name)`, [workspaceId]); }
   async updateCustomer(id: string, patch: Partial<Pick<Customer, "name" | "notes">>) {
     const c = await this.getCustomer(id);
     if (!c) throw new Error(`No customer ${id}`);
@@ -324,17 +470,17 @@ export class PgStore implements Store {
   private async putProject(p: Project) {
     await this.init();
     await this.sql.query(
-      `insert into projects (id, project_id, key, customer_id, data) values ($1,$1,$2,$3,$4)
-       on conflict (id) do update set data = excluded.data, key = excluded.key, customer_id = excluded.customer_id`,
-      [p.id, p.figmaToken, p.customerId, JSON.stringify(p)],
+      `insert into projects (id, project_id, key, customer_id, workspace_id, data) values ($1,$1,$2,$3,$4,$5)
+       on conflict (id) do update set data = excluded.data, key = excluded.key, customer_id = excluded.customer_id, workspace_id = excluded.workspace_id`,
+      [p.id, p.figmaToken, p.customerId, p.workspaceId, JSON.stringify(p)],
     );
   }
   async createProject(p: Project) { await this.putProject(p); }
   async getProject(id: string) { return (await this.rows<Project>(`select data from projects where id=$1`, [id]))[0] ?? null; }
-  async listProjects(customerId?: string) {
+  async listProjects(workspaceId: string, customerId?: string) {
     return customerId
-      ? this.rows<Project>(`select data from projects where customer_id=$1 order by created_at desc`, [customerId])
-      : this.rows<Project>(`select data from projects order by created_at desc`);
+      ? this.rows<Project>(`select data from projects where workspace_id=$1 and customer_id=$2 order by created_at desc`, [workspaceId, customerId])
+      : this.rows<Project>(`select data from projects where workspace_id=$1 order by created_at desc`, [workspaceId]);
   }
   async updateProject(id: string, patch: Partial<Project>) {
     const p = await this.getProject(id);
@@ -344,8 +490,10 @@ export class PgStore implements Store {
     return next;
   }
   async projectByFigmaToken(token: string) { return (await this.rows<Project>(`select data from projects where key=$1`, [token]))[0] ?? null; }
-  async projectByFigmaFile(fileKey: string) {
-    return (await this.rows<Project>(`select data from projects where data->>'figmaFileKey' = $1 order by created_at desc limit 1`, [fileKey]))[0] ?? null;
+  async projectByFigmaFile(workspaceId: string, fileKey: string) {
+    return (await this.rows<Project>(
+      `select data from projects where workspace_id=$1 and data->>'figmaFileKey' = $2 order by created_at desc limit 1`, [workspaceId, fileKey],
+    ))[0] ?? null;
   }
 
   /** Every save becomes a new version; the documents row always holds the latest. */
@@ -415,6 +563,23 @@ export class PgStore implements Store {
     return next;
   }
 
+  async addChangeRequest(c: Omit<ChangeRequest, "id" | "ref" | "createdAt" | "status">) {
+    const n = (await this.listChangeRequests(c.projectId)).length + 1;
+    const row: ChangeRequest = { ...c, id: randomUUID(), ref: `CR-${String(n).padStart(3, "0")}`, status: "open", createdAt: now() };
+    await this.put("change_requests", row.id, c.projectId, row.status, row);
+    return row;
+  }
+  async listChangeRequests(projectId: string) {
+    return this.rows<ChangeRequest>(`select data from change_requests where project_id=$1 order by created_at`, [projectId]);
+  }
+  async updateChangeRequest(id: string, patch: Partial<ChangeRequest>) {
+    const c = (await this.rows<ChangeRequest>(`select data from change_requests where id=$1`, [id]))[0];
+    if (!c) throw new Error("No such change request");
+    const next = { ...c, ...patch };
+    await this.put("change_requests", id, c.projectId, next.status, next);
+    return next;
+  }
+
   async addGate(g: Omit<Gate, "id" | "createdAt" | "status">) {
     const row: Gate = { ...g, id: randomUUID(), status: "open", createdAt: now() };
     await this.put("gates", row.id, g.projectId, g.gate, row);
@@ -462,8 +627,10 @@ export class PgStore implements Store {
   }
   async listFigmaJobs(projectId: string) { return this.rows<FigmaJob>(`select data from figma_jobs where project_id=$1 order by created_at`, [projectId]); }
 
-  async getTeamSettings() { return (await this.rows<TeamSettings>(`select data from settings where id='team'`))[0] ?? { models: {} }; }
-  async putTeamSettings(s: TeamSettings) { await this.put("settings", "team", "team", null, s); }
+  async getTeamSettings(workspaceId: string) {
+    return (await this.rows<TeamSettings>(`select data from settings where id=$1`, [`team:${workspaceId}`]))[0] ?? { models: {} };
+  }
+  async putTeamSettings(workspaceId: string, s: TeamSettings) { await this.put("settings", `team:${workspaceId}`, workspaceId, "team", s); }
 }
 
 interface DocColumns {

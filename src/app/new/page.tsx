@@ -6,6 +6,7 @@ import { db } from "@/lib/store";
 import { AGENTS } from "@/lib/agents";
 import { binding } from "@/lib/models";
 import { RECOMMENDED, TASKS } from "@/lib/model-catalog";
+import { requireSession } from "@/lib/session";
 
 export const dynamic = "force-dynamic";
 
@@ -13,7 +14,8 @@ const TYPES = ["Website", "Redesign of an existing site", "Product (SaaS, CRM, d
 
 export default async function NewProject({ searchParams }: PageProps<"/new">) {
   const { error, customer: preset } = await searchParams;
-  const [team, customers] = await Promise.all([db().getTeamSettings(), db().listCustomers()]);
+  const s = await requireSession();
+  const [team, customers] = await Promise.all([db().getTeamSettings(s.workspace.id), db().listCustomers(s.workspace.id)]);
   const presetId = typeof preset === "string" && customers.some((c) => c.id === preset) ? preset : "";
   return (
     <div className="mx-auto w-full max-w-3xl px-4 py-8 sm:px-8">

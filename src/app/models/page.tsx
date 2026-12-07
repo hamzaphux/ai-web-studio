@@ -5,12 +5,14 @@ import { RECOMMENDED, TASKS, modelCatalog } from "@/lib/model-catalog";
 import { saveTeamModels } from "../actions";
 import { SubmitButton } from "@/components/SubmitButton";
 import { ModelPicker } from "@/components/ModelPicker";
+import { requireSession } from "@/lib/session";
 
 export const dynamic = "force-dynamic";
 
 export default async function Models({ searchParams }: PageProps<"/models">) {
   const { error, saved } = await searchParams;
-  const [team, catalog] = await Promise.all([db().getTeamSettings(), modelCatalog()]);
+  const s = await requireSession();
+  const [team, catalog] = await Promise.all([db().getTeamSettings(s.workspace.id), modelCatalog()]);
   return (
     <div className="mx-auto w-full max-w-5xl px-4 py-8 sm:px-8">
       <h1 className="text-2xl font-semibold tracking-tight">Models</h1>

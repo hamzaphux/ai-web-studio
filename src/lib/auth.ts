@@ -17,19 +17,21 @@ export async function sessionValue(): Promise<string> {
 }
 
 /**
- * The team's Figma plugin key, built into the plugin people download. Derived from the team password, so
- * changing the password retires every downloaded plugin. Locally (no password) it is a fixed dev key.
+ * A workspace's Figma plugin key, built into the plugin its members download. Each workspace has its own, so
+ * a plugin only ever reaches its own workspace's projects. Derived from a server secret: changing the secret
+ * retires every downloaded plugin.
  */
-export async function pluginKey(): Promise<string> {
-  const secret = process.env.APP_PASSWORD || "aiws-local-dev";
+export async function pluginKey(workspaceId: string): Promise<string> {
+  const secret = process.env.PLUGIN_SECRET || process.env.CLERK_SECRET_KEY || process.env.APP_PASSWORD || "aiws-local-dev";
   const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode("aiws-figma-plugin-v1"));
+  const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`aiws-figma-plugin-v2:${workspaceId}`));
   return Array.from(new Uint8Array(sig).slice(0, 18), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-export async function checkPluginKey(given: unknown): Promise<boolean> {
-  if (typeof given !== "string") return false;
-  const want = await pluginKey();
+/** True when the key is the one built into this workspace's plugin download. */
+export async function checkPluginKey(workspaceId: unknown, given: unknown): Promise<boolean> {
+  if (typeof given !== "string" || typeof workspaceId !== "string" || !workspaceId) return false;
+  const want = await pluginKey(workspaceId);
   if (given.length !== want.length) return false;
   let diff = 0;
   for (let i = 0; i < want.length; i++) diff |= want.charCodeAt(i) ^ given.charCodeAt(i);

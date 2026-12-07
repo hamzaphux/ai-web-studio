@@ -1,12 +1,12 @@
 import Link from "next/link";
-import { notFound } from "next/navigation";
 import { db } from "@/lib/store";
 import { AGENTS } from "@/lib/agents";
 import { binding, usingMock } from "@/lib/models";
 import { figmaConnected } from "@/lib/figma";
-import type { AgentId, Gate, Project, Question } from "@/lib/types";
-import { answerQuestions, continueAfterCredits, continueWithoutFigma, decideGate, moveProject, raiseBudget, stopProject } from "../../actions";
+import type { AgentId, ChangeRequest, Gate, Project, Question } from "@/lib/types";
+import { answerQuestions, continueAfterCredits, continueAfterLimit, continueWithoutFigma, decideGate, markProjectDone, moveProject, raiseBudget, reopenProject, requestChange, stopProject } from "../../actions";
 import { filePath } from "@/lib/files";
+import { ownProject, requireSession } from "@/lib/session";
 import { StatusPill } from "@/components/StatusPill";
 import { SubmitButton } from "@/components/SubmitButton";
 import { AutoRefresh } from "@/components/AutoRefresh";
@@ -17,11 +17,11 @@ export const dynamic = "force-dynamic";
 export default async function ProjectPage({ params }: PageProps<"/p/[id]">) {
   const { id } = await params;
   const store = db();
-  const project = await store.getProject(id);
-  if (!project) notFound();
-  const [questions, gates, docs, events, usage, jobs, team, customers] = await Promise.all([
+  const s = await requireSession();
+  const project = await ownProject(s, id);
+  const [questions, gates, docs, events, usage, jobs, team, customers, changes] = await Promise.all([
     store.listQuestions(id), store.listGates(id), store.listDocs(id), store.listEvents(id, 80), store.listUsage(id), store.listFigmaJobs(id),
-    store.getTeamSettings(), store.listCustomers(),
+    store.getTeamSettings(s.workspace.id), store.listCustomers(s.workspace.id), store.listChangeRequests(id),
   ]);
   const customer = customers.find((c) => c.id === project.customerId);
   const spent = usage.reduce((s, u) => s + u.costUsd, 0);
@@ -36,10 +36,11 @@ export default async function ProjectPage({ params }: PageProps<"/p/[id]">) {
     }, {}),
   );
   const active = project.status === "running" || project.status === "waiting";
+  const changeWorking = changes.some((c) => c.status === "working");
 
   return (
     <div className="mx-auto w-full max-w-6xl px-4 py-8 sm:px-8">
-      <AutoRefresh active={active} />
+      <AutoRefresh active={active || changeWorking} />
       <p className="text-sm text-ink-3">
         <Link href="/" className="hover:text-ink">Projects</Link>
         {customer && <> › <Link href={`/customers/${customer.id}`} className="hover:text-ink">{customer.name}</Link></>}
@@ -54,6 +55,12 @@ export default async function ProjectPage({ params }: PageProps<"/p/[id]">) {
           {active && (
             <form action={stopProject.bind(null, id)}><SubmitButton ghost>Stop</SubmitButton></form>
           )}
+          {project.status === "delivered" && (
+            <form action={markProjectDone.bind(null, id)}><SubmitButton ghost>Mark as done</SubmitButton></form>
+          )}
+          {["done", "stopped", "failed"].includes(project.status) && (
+            <form action={reopenProject.bind(null, id)}><SubmitButton ghost>Reopen</SubmitButton></form>
+          )}
         </div>
       </div>
       {project.error && <p className="card mt-4 bg-bad-bg p-4 text-sm text-bad">{project.error}</p>}
@@ -66,20 +73,28 @@ export default async function ProjectPage({ params }: PageProps<"/p/[id]">) {
               {gate && <GateCard project={project} gate={gate} />}
               {project.wait?.kind === "budget" && <BudgetCard project={project} spent={spent} />}
               {project.wait?.kind === "credits" && <CreditsCard project={project} />}
+              {project.wait?.kind === "limit" && <LimitCard project={project} />}
               {project.wait?.kind === "figma" && <FigmaWaitCard project={project} waiting={jobs.filter((j) => j.status === "queued" || j.status === "running").length} live={figmaLive} />}
               {open.length > 0 && <QuestionsCard projectId={id} questions={open} />}
-              {!gate && !["budget", "credits", "figma"].includes(project.wait?.kind ?? "") && open.length === 0 && (
-                <p className="card p-4 text-sm text-ink-3">{project.status === "running" ? "Nothing right now. The agents are working." : "Nothing."}</p>
+              {!gate && !["budget", "credits", "figma", "limit"].includes(project.wait?.kind ?? "") && open.length === 0 && (
+                <p className="card p-4 text-sm text-ink-3">
+                  {project.status === "running" || changeWorking ? "Nothing right now. The agents are working."
+                    : project.status === "delivered" ? "Nothing. The handover is ready; send a change or update below whenever the client asks."
+                    : project.status === "done" ? "Nothing. Marked as done; a new change or update below reopens it."
+                    : "Nothing."}
+                </p>
               )}
             </div>
           </section>
+
+          <ChangesSection project={project} changes={changes} docPaths={new Set(docs.map((d) => d.path))} />
 
           <section>
             <div className="flex flex-wrap items-baseline justify-between gap-2">
               <h2 className="text-sm font-semibold uppercase tracking-wide text-ink-3">Documents</h2>
               {docs.length > 0 && <a href={`/api/files/project/${id}`} className="text-xs text-ink-3 underline hover:text-ink">Download all (.zip)</a>}
             </div>
-            {customer && <p className="mt-1 break-all font-mono text-xs text-ink-3">Files: {filePath(customer, project, "")}</p>}
+            {customer && <p className="mt-1 break-all font-mono text-xs text-ink-3">Files: {filePath(s.workspace, customer, project, "")}</p>}
             <div className="card mt-3 divide-y divide-line">
               {docs.length === 0 && <p className="p-4 text-sm text-ink-3">None yet.</p>}
               {docs.map((d) => (
@@ -197,6 +212,81 @@ function BudgetCard({ project, spent }: { project: Project; spent: number }) {
         <input className="input w-32" type="number" name="budget" min={1} max={2000} defaultValue={Math.ceil(project.budgetUsd * 2)} aria-label="New budget in USD" />
         <SubmitButton>Raise budget and continue</SubmitButton>
       </div>
+    </form>
+  );
+}
+
+const AREAS: [AgentId | "auto", string][] = [
+  ["auto", "Let the studio decide"], ["intake", "Brief and PRD"], ["research", "Research"], ["ia", "IA and sitemap"],
+  ["copy", "Copy"], ["moodboard", "Moodboard"], ["flow", "User flows"], ["wireframe", "Wireframes"],
+  ["brand", "Brand"], ["visual", "Hi-fi design"], ["graphics", "Graphics and photos"],
+];
+const CR_STATUS: Record<ChangeRequest["status"], string> = {
+  open: "Waiting", working: "In progress", review: "Waiting for your approval", done: "Done",
+};
+
+/**
+ * Changes (revise what was delivered) and updates (add something new), at any stage. A project is never closed
+ * for them: during the pipeline they're done before the next gate; after delivery straight away, then posted.
+ */
+function ChangesSection({ project, changes, docPaths }: { project: Project; changes: ChangeRequest[]; docPaths: Set<string> }) {
+  const midPipeline = project.status === "running" || project.status === "waiting";
+  const when = midPipeline
+    ? "The studio does it before the next gate, and that gate shows it to you."
+    : project.status === "delivered"
+      ? "The studio starts on it now and posts it for your approval."
+      : "This reopens the project: the studio does it, then posts it for your approval.";
+  return (
+    <section>
+      <h2 className="text-sm font-semibold uppercase tracking-wide text-ink-3">Changes and updates</h2>
+      <form action={requestChange.bind(null, project.id)} className="card mt-3 grid gap-3 p-4">
+        <fieldset className="flex flex-wrap gap-4 text-sm">
+          <legend className="sr-only">Kind of request</legend>
+          <label className="flex items-center gap-2"><input type="radio" name="kind" value="change" defaultChecked /> Change something delivered</label>
+          <label className="flex items-center gap-2"><input type="radio" name="kind" value="update" /> Update: add something new</label>
+        </fieldset>
+        <label className="grid gap-1.5">
+          <span className="text-xs font-medium">What does the client want?</span>
+          <textarea name="text" required minLength={5} className="input min-h-24" placeholder="e.g. Make the pricing section easier to scan, or: add an FAQ page" />
+        </label>
+        <div className="flex flex-wrap items-end gap-3">
+          <label className="grid min-w-0 flex-1 gap-1.5">
+            <span className="text-xs font-medium">Area</span>
+            <select name="area" defaultValue="auto" className="input">
+              {AREAS.map(([v, label]) => <option key={v} value={v}>{label}</option>)}
+            </select>
+          </label>
+          <SubmitButton>Send request</SubmitButton>
+        </div>
+        <p className="text-xs text-ink-3">{when}</p>
+      </form>
+      {changes.length > 0 && (
+        <ol className="card mt-3 divide-y divide-line">
+          {[...changes].reverse().map((c) => (
+            <li key={c.id} className="grid gap-1 px-4 py-3 text-sm">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-medium">{c.ref} · {c.kind === "update" ? "Update" : "Change"}</span>
+                <span className={`rounded-full px-2 py-0.5 text-xs ${c.status === "done" ? "bg-good-bg text-good" : c.status === "review" ? "bg-warn-bg text-warn" : "bg-canvas text-ink-2"}`}>{CR_STATUS[c.status]}</span>
+              </div>
+              <p className="break-words text-ink-2">{c.text}</p>
+              <p className="text-xs text-ink-3">
+                {new Date(c.createdAt).toLocaleDateString()}{c.agent ? ` · ${AGENTS[c.agent]?.title ?? c.agent}` : ""}
+                {docPaths.has(`changes/${c.ref}.md`) && <> · <Link href={`/p/${project.id}/doc?path=${encodeURIComponent(`changes/${c.ref}.md`)}`} className="underline">what changed</Link></>}
+              </p>
+            </li>
+          ))}
+        </ol>
+      )}
+    </section>
+  );
+}
+
+function LimitCard({ project }: { project: Project }) {
+  return (
+    <form action={continueAfterLimit.bind(null, project.id)} className="card grid gap-3 p-4">
+      <p className="text-sm font-medium">This workspace reached its monthly AI limit ({project.wait?.note}), so the agents paused. Nothing is lost.</p>
+      <p className="text-sm text-ink-2">It carries on when the limit is raised (the project continues by itself) or next month. You can also check again.</p>
+      <div><SubmitButton ghost>Check again</SubmitButton></div>
     </form>
   );
 }

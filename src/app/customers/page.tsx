@@ -2,12 +2,14 @@ import Link from "next/link";
 import { db } from "@/lib/store";
 import { createCustomer } from "../actions";
 import { SubmitButton } from "@/components/SubmitButton";
+import { requireSession } from "@/lib/session";
 
 export const dynamic = "force-dynamic";
 
 export default async function Customers({ searchParams }: PageProps<"/customers">) {
   const { error } = await searchParams;
-  const [customers, projects] = await Promise.all([db().listCustomers(), db().listProjects()]);
+  const s = await requireSession();
+  const [customers, projects] = await Promise.all([db().listCustomers(s.workspace.id), db().listProjects(s.workspace.id)]);
   return (
     <div className="mx-auto w-full max-w-4xl px-4 py-8 sm:px-8">
       <h1 className="text-2xl font-semibold tracking-tight">Customers</h1>

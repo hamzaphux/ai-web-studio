@@ -1,19 +1,18 @@
 import Link from "next/link";
-import { notFound } from "next/navigation";
 import { db } from "@/lib/store";
 import { projectSlug } from "@/lib/files";
 import { renameCustomer } from "../../actions";
 import { SubmitButton } from "@/components/SubmitButton";
 import { StatusPill } from "@/components/StatusPill";
+import { ownCustomer, requireSession } from "@/lib/session";
 
 export const dynamic = "force-dynamic";
 
 export default async function CustomerPage({ params }: PageProps<"/customers/[id]">) {
   const { id } = await params;
-  const store = db();
-  const customer = await store.getCustomer(id);
-  if (!customer) notFound();
-  const projects = await store.listProjects(id);
+  const s = await requireSession();
+  const customer = await ownCustomer(s, id);
+  const projects = await db().listProjects(s.workspace.id, id);
   return (
     <div className="mx-auto w-full max-w-4xl px-4 py-8 sm:px-8">
       <Link href="/customers" className="text-sm text-ink-3 hover:text-ink">← Customers</Link>

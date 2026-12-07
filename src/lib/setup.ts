@@ -1,6 +1,7 @@
 import { databaseUrl, db } from "./store";
 import { baseUrl } from "./models";
 import { fileStorage } from "./files";
+import { clerkOn } from "./session";
 
 export interface Check { name: string; ok: boolean; detail: string }
 
@@ -22,12 +23,21 @@ export async function setupChecks(): Promise<Check[]> {
     });
   } else {
     try {
-      await db().listProjects();
+      await db().listWorkspaces();
       checks.push({ name: "Database", ok: true, detail: `Connected through ${conn.name}.` });
     } catch (e) {
       checks.push({ name: "Database", ok: false, detail: `${conn.name} is set, but the database refused: ${redact((e as Error).message)}` });
     }
   }
+
+  checks.push({
+    name: "Accounts (Clerk)", ok: clerkOn() || !process.env.VERCEL,
+    detail: clerkOn()
+      ? "Clerk is connected: people sign up, and each workspace (Clerk organization) has its own data."
+      : process.env.VERCEL
+        ? "Not connected, so the app uses the single team password. To sell it with accounts, add Clerk from the Vercel Marketplace, then redeploy."
+        : "Not connected: this computer uses the team password (or no sign-in). Fine for local work.",
+  });
 
   const files = fileStorage();
   checks.push({

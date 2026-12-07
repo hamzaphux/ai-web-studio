@@ -1,4 +1,8 @@
+import { redirect } from "next/navigation";
+import { clerkOn } from "@/lib/session";
+
 export default async function Login({ searchParams }: PageProps<"/login">) {
+  if (clerkOn()) redirect("/sign-in");
   const sp = await searchParams;
   const next = typeof sp.next === "string" ? sp.next : "/";
   return (

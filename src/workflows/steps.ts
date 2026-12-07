@@ -1,10 +1,10 @@
 import { FatalError } from "workflow";
-import { db } from "@/lib/store";
+import { db, monthStart } from "@/lib/store";
 import { AGENTS, mockTurn } from "@/lib/agents";
 import { binding, openRouter, usingMock, type Msg } from "@/lib/models";
 import { TOOL_DEFS, runTool } from "@/lib/tools";
 import { figmaConnected, STALE_JOB_MS } from "@/lib/figma";
-import type { AgentId, GateId, Project } from "@/lib/types";
+import type { AgentId, ChangeRequest, GateId, Project } from "@/lib/types";
 
 /**
  * Every side effect of the pipeline is a step: each one runs in its own function invocation, is retried on
@@ -14,7 +14,8 @@ import type { AgentId, GateId, Project } from "@/lib/types";
 export type TurnResult =
   | { kind: "message"; message: Msg }
   | { kind: "budget"; spent: number; budget: number }
-  | { kind: "credits"; note: string };
+  | { kind: "credits"; note: string }
+  | { kind: "limit"; spent: number; limit: number };
 
 /** One model call for one agent. Records tokens and cost. Stops before spending past the project budget. */
 export async function modelTurn(projectId: string, agent: AgentId, messages: Msg[]): Promise<TurnResult> {
@@ -25,6 +26,12 @@ export async function modelTurn(projectId: string, agent: AgentId, messages: Msg
   if (project.status === "stopped") throw new FatalError("Stopped by the owner");
   const spent = (await store.listUsage(projectId)).reduce((s, u) => s + u.costUsd, 0);
   if (spent >= project.budgetUsd) return { kind: "budget", spent, budget: project.budgetUsd };
+  // The workspace's monthly limit across all its projects: the platform pays OpenRouter and bills workspaces.
+  if (!usingMock()) {
+    const ws = await store.getWorkspace(project.workspaceId);
+    const month = ws ? await store.workspaceSpend(ws.id, monthStart()) : 0;
+    if (ws && month >= ws.monthlyLimitUsd) return { kind: "limit", spent: month, limit: ws.monthlyLimitUsd };
+  }
 
   const tools = AGENTS[agent].tools.map((t) => TOOL_DEFS[t]);
   if (usingMock()) {
@@ -33,7 +40,7 @@ export async function modelTurn(projectId: string, agent: AgentId, messages: Msg
     return { kind: "message", message };
   }
   try {
-    const team = await store.getTeamSettings();
+    const team = await store.getTeamSettings(project.workspaceId);
     const c = await openRouter(agent, messages, tools, binding(agent, team.models[agent], project.settings.models?.[agent]));
     await store.addUsage({ projectId, agent, model: c.model, inputTokens: c.inputTokens, outputTokens: c.outputTokens, costUsd: c.costUsd });
     if (c.finishReason === "length") {
@@ -141,26 +148,54 @@ export async function answersText(projectId: string): Promise<string> {
 
 export async function setWait(projectId: string, wait: NonNullable<Project["wait"]>, phase: string) {
   "use step";
-  await db().updateProject(projectId, { wait, phase, status: "waiting", error: undefined });
+  // Waiting for a change request means delivered (or done, if the owner already marked it so), not "waiting on you".
+  const current = await db().getProject(projectId);
+  const status = wait.kind !== "request" ? "waiting" : current?.status === "done" ? "done" : "delivered";
+  await db().updateProject(projectId, { wait, phase, status, error: undefined });
 }
 
-export async function openGate(projectId: string, gate: GateId, n: number, round: number): Promise<string> {
+/** The oldest change or update request nobody has started, if any. */
+export async function nextChangeRequest(projectId: string): Promise<ChangeRequest | null> {
+  "use step";
+  return (await db().listChangeRequests(projectId)).find((c) => c.status === "open") ?? null;
+}
+
+export async function setChangeRequest(projectId: string, id: string, patch: Partial<ChangeRequest>, note?: string) {
+  "use step";
+  await db().updateChangeRequest(id, patch.status === "done" ? { ...patch, doneAt: new Date().toISOString() } : patch);
+  if (note) await db().addEvent({ projectId, agent: "system", kind: "info", text: note });
+}
+
+const CHANGE_AGENTS: AgentId[] = ["intake", "research", "ia", "copy", "moodboard", "flow", "wireframe", "brand", "visual", "graphics"];
+
+/** The agent the orchestrator chose in its plan ("Agent: copy"), or a sensible default. */
+export async function agentFromPlan(projectId: string, docPath: string): Promise<AgentId> {
+  "use step";
+  const plan = (await db().getDoc(projectId, docPath))?.content ?? "";
+  const named = /agent:\s*([a-z]+)/i.exec(plan)?.[1]?.toLowerCase() as AgentId | undefined;
+  return named && CHANGE_AGENTS.includes(named) ? named : "visual";
+}
+
+export async function openGate(projectId: string, gate: GateId, n: number, round: number, postPath = `brief/gate${n}-post.md`): Promise<string> {
   "use step";
   const store = db();
-  const post = await store.getDoc(projectId, `brief/gate${n}-post.md`);
+  const post = await store.getDoc(projectId, postPath);
   const g = await store.addGate({
     projectId, gate, round,
     summary: post?.content ?? "Ready for your approval.",
     links: (await store.listDocs(projectId)).filter((d) => !d.path.startsWith("reviews/") || d.path.endsWith("debate.md")).map((d) => ({ label: d.path, href: d.path })),
   });
-  await store.addEvent({ projectId, agent: "system", kind: "gate", text: `Gate ${n} (${gate}) is ready for your approval` });
+  await store.addEvent({
+    projectId, agent: "system", kind: "gate",
+    text: gate === "change" ? "A change is ready for your approval" : `Gate ${n} (${gate}) is ready for your approval`,
+  });
   return g.id;
 }
 
-export async function finish(projectId: string) {
+/** The handover is ready. The project stays open for changes and updates; only the owner marks it done. */
+export async function delivered(projectId: string) {
   "use step";
-  await db().updateProject(projectId, { status: "done", phase: "Design handover ready", wait: undefined });
-  await db().addEvent({ projectId, agent: "system", kind: "info", text: "Project finished: design handover is ready" });
+  await db().addEvent({ projectId, agent: "system", kind: "info", text: "Design handover is ready. The project stays open for changes and updates." });
 }
 
 export async function fail(projectId: string, message: string) {

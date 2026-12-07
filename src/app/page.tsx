@@ -1,8 +1,10 @@
 import Link from "next/link";
+import { unstable_rethrow } from "next/navigation";
 import { db } from "@/lib/store";
 import { StatusPill } from "@/components/StatusPill";
 import { SetupList } from "@/components/SetupList";
 import { setupChecks } from "@/lib/setup";
+import { requireSession } from "@/lib/session";
 import type { Customer, Project } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
@@ -10,8 +12,10 @@ export const dynamic = "force-dynamic";
 export default async function Home() {
   let projects: Project[], customers: Customer[];
   try {
-    [projects, customers] = await Promise.all([db().listProjects(), db().listCustomers()]);
-  } catch {
+    const s = await requireSession();
+    [projects, customers] = await Promise.all([db().listProjects(s.workspace.id), db().listCustomers(s.workspace.id)]);
+  } catch (e) {
+    unstable_rethrow(e); // let "go and sign in" redirects through
     // Don't show a blank server error: say what is missing.
     const checks = await setupChecks();
     return (
